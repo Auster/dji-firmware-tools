@@ -206,6 +206,8 @@ f.camera_iso_type = ProtoField.uint8 ("dji_dumlv1.camera_iso_type", "ISO Type", 
 -- White Balance (0x2C, 0x2D)
 f.camera_white_balance = ProtoField.uint8 ("dji_dumlv1.camera_white_balance", "White Balance", base.HEX, enums.CAMERA_WHITE_BALANCE_ENUM)
 f.camera_white_balance_kelvin = ProtoField.uint16 ("dji_dumlv1.camera_white_balance_kelvin", "Color Temp (K)", base.DEC)
+f.camera_white_balance_tint = ProtoField.uint16 ("dji_dumlv1.camera_white_balance_tint", "Tint", base.DEC)
+f.camera_white_balance_status = ProtoField.uint8 ("dji_dumlv1.camera_white_balance_status", "Return Code", base.HEX, nil, nil, "0 means success")
 
 -- Exposure Compensation/Bias (0x2E, 0x2F)
 f.camera_exposure_bias = ProtoField.int8 ("dji_dumlv1.camera_exposure_bias", "EV Compensation (1/3 stops)", base.DEC)
@@ -476,18 +478,48 @@ local function camera_iso_dissector(pkt_length, buffer, pinfo, subtree)
 end
 
 -- White Balance Dissector (0x2C)
+-- White Balance Dissector (0x2C set, 0x2D get)
+--
+-- Responses lead with a return code, requests do not, so the mode is at a
+-- different offset in each direction. Reading payload(0) as the mode in both
+-- directions shifts a 0x2D response by one byte, which is what this used to
+-- do.
+--
+--   0x2C request   [mode:u8][temp:u16][tint:u16]
+--   0x2C response  [ret:u8]
+--   0x2D request   empty
+--   0x2D response  [ret:u8][mode:u8][temp:u16][tint:u16]
+--
+-- The tint field is what the HG330 DS monitor's GUI reads back and writes
+-- alongside the mode; cameras that answer with the shorter [mode][temp] form
+-- still decode, since every field past the first is length-guarded.
 local function camera_white_balance_dissector(pkt_length, buffer, pinfo, subtree)
+    local pack_type = bit32.rshift(bit32.band(buffer(8,1):uint(), 0x80), 7)
+
     local offset = 11
     local payload = buffer(offset, pkt_length - offset - 2)
     offset = 0
 
-    if payload:len() >= 1 then
+    if pack_type ~= 0 then -- Response leads with the return code
+        if payload:len() < 1 then
+            return
+        end
+        subtree:add_le (f.camera_white_balance_status, payload(offset, 1))
+        offset = offset + 1
+    end
+
+    if payload:len() >= offset + 1 then
         subtree:add_le (f.camera_white_balance, payload(offset, 1))
         offset = offset + 1
     end
 
-    if payload:len() >= 3 then
+    if payload:len() >= offset + 2 then
         subtree:add_le (f.camera_white_balance_kelvin, payload(offset, 2))
+        offset = offset + 2
+    end
+
+    if payload:len() >= offset + 2 then
+        subtree:add_le (f.camera_white_balance_tint, payload(offset, 2))
         offset = offset + 2
     end
 end
