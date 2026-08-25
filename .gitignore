@@ -31,3 +31,5 @@ env/
 
 CLAUDE.md
 dji_bin/
+.mcp.json
+.claude/
