@@ -167,6 +167,168 @@ local function hd_link_channel_plan_dissector(pkt_length, buffer, pinfo, subtree
 end
 
 -- ===========================================================================
+-- HD Link - HDLnk SDR Vt Config Info Get - 0x21
+-- ===========================================================================
+--
+-- Empty request; the ground unit answers with its current video-transmission
+-- radio configuration. Field names follow the radio service's own log format
+-- ("get_sdr_vt_config: size %u, band %u, bandwidth %u, mode %u, channel %u"),
+-- but the mapping of the last fields onto the payload is not fully pinned
+-- down, so only what was confirmed by observation is labelled.
+--
+--   Offset  Size  Description
+--   ------  ----  ----------------------------------------------------------
+--   0       1     Return code (0 = success)
+--   1       1     Size
+--   2       1     Band (1 = 2.4 GHz, 2 = 5 GHz in observed captures)
+--   3       2     OFDM channel ID (uint16 LE, same encoding as 0xF6)
+--   5       1     Mode
+--   6       1     Channel
+--
+-- Observed on a production HG330 DS:
+--   idle, no peer linked:  00 01 01 f2 03 01 01   → band 1, id 1010 → 2409 MHz
+--   linked to a TX:        00 01 02 9c 08 03 01   → band 2, id 2204 → 5270 MHz
+--
+-- The linked value tracks the channel the pair settled on, and that channel
+-- also appears in the 0xF6 hop plan, which makes this command a cheap way to
+-- tell whether a wireless link is actually up.
+
+local HDLNK_VT_CFG_BAND_ENUM = {
+    [1] = '2.4 GHz',
+    [2] = '5 GHz',
+}
+
+f.hd_link_vt_cfg_status  = ProtoField.uint8 ("dji_dumlv1.hd_link_vt_cfg_status",
+    "Return Code", base.HEX, nil, nil, "0 means success")
+f.hd_link_vt_cfg_size    = ProtoField.uint8 ("dji_dumlv1.hd_link_vt_cfg_size", "Size", base.DEC)
+f.hd_link_vt_cfg_band    = ProtoField.uint8 ("dji_dumlv1.hd_link_vt_cfg_band",
+    "Band", base.DEC, HDLNK_VT_CFG_BAND_ENUM)
+f.hd_link_vt_cfg_freq_id = ProtoField.uint16("dji_dumlv1.hd_link_vt_cfg_freq_id",
+    "Freq ID", base.HEX, nil, nil, "DJI internal OFDM channel identifier (LE uint16)")
+f.hd_link_vt_cfg_mode    = ProtoField.uint8 ("dji_dumlv1.hd_link_vt_cfg_mode", "Mode", base.DEC)
+f.hd_link_vt_cfg_channel = ProtoField.uint8 ("dji_dumlv1.hd_link_vt_cfg_channel", "Channel", base.DEC)
+
+local function hd_link_sdr_vt_config_dissector(pkt_length, buffer, pinfo, subtree)
+    local pack_type = bit32.rshift(bit32.band(buffer(8,1):uint(), 0x80), 7)
+
+    local offset = 11
+    local payload = buffer(offset, pkt_length - offset - 2)
+    offset = 0
+
+    if pack_type == 0 then -- Request carries no payload
+        if payload:len() ~= 0 then
+            subtree:add_expert_info(PI_PROTOCOL, PI_WARN,
+                "HDLnk SDR Vt Config Info Get: request expected to be empty")
+        end
+        return
+    end
+
+    if payload:len() < 7 then
+        subtree:add_expert_info(PI_MALFORMED, PI_ERROR,
+            "HDLnk SDR Vt Config Info Get: response shorter than 7 bytes")
+        return
+    end
+
+    subtree:add_le (f.hd_link_vt_cfg_status, payload(0, 1))
+    subtree:add_le (f.hd_link_vt_cfg_size,   payload(1, 1))
+    subtree:add_le (f.hd_link_vt_cfg_band,   payload(2, 1))
+
+    local stored    = payload(3, 2):le_uint()
+    local freq_item = subtree:add_le (f.hd_link_vt_cfg_freq_id, payload(3, 2))
+    local freq_mhz  = decode_ofdm_freq_mhz(stored)
+    if freq_mhz then
+        freq_item:append_text(string.format("  →  %d MHz", freq_mhz))
+    end
+
+    subtree:add_le (f.hd_link_vt_cfg_mode,    payload(5, 1))
+    subtree:add_le (f.hd_link_vt_cfg_channel, payload(6, 1))
+    offset = 7
+
+    if (payload:len() ~= offset) then
+        subtree:add_expert_info(PI_PROTOCOL, PI_WARN,
+            "HDLnk SDR Vt Config Info Get: Payload size different than expected")
+    end
+end
+
+-- ===========================================================================
+-- HD Link - HDLnk SDR UAV Select - 0xA7
+-- ===========================================================================
+--
+-- Picks one peer out of the pairing record list the radio built while pairing
+-- was armed (see RC 0x2F). The GUI emits this from both
+-- DevicePigeonUAVSelect_set_func and DevicePigeonUAVPasswordCheck_set_func,
+-- with a fixed 27-byte payload.
+--
+--   Offset  Size  Description
+--   ------  ----  ----------------------------------------------------------
+--   0       4     Device ID (uint32 LE), from the discovered peer list
+--   4       2     Device type (uint16 LE) - see RC 0x79 for the type codes
+--   6       21    Padding, zero in observed packets
+--
+-- Selecting a peer whose device type differs from the ground unit's active
+-- personality is what drives the modem firmware switch (u-boot env rewrite
+-- plus reboot) before the bind proceeds.
+--
+-- Response is a single return code. A device ID that is not in the current
+-- record list is rejected with 0xE6, which is what an invented ID produces.
+
+f.hd_link_uav_sel_dev_id   = ProtoField.uint32("dji_dumlv1.hd_link_uav_sel_dev_id",
+    "Device ID", base.HEX)
+f.hd_link_uav_sel_dev_type = ProtoField.uint16("dji_dumlv1.hd_link_uav_sel_dev_type",
+    "Device Type", base.HEX, nil, nil, "0x1400 hg330_tx, 0x2C00 wm630 (Inspire 3)")
+f.hd_link_uav_sel_padding  = ProtoField.bytes ("dji_dumlv1.hd_link_uav_sel_padding",
+    "Padding", base.SPACE)
+f.hd_link_uav_sel_status   = ProtoField.uint8 ("dji_dumlv1.hd_link_uav_sel_status",
+    "Return Code", base.HEX, nil, nil, "0 means success; 0xE6 = device not in record list")
+
+local UAV_SELECT_REQ_LEN = 27
+
+local function hd_link_sdr_uav_select_dissector(pkt_length, buffer, pinfo, subtree)
+    local pack_type = bit32.rshift(bit32.band(buffer(8,1):uint(), 0x80), 7)
+
+    local offset = 11
+    local payload = buffer(offset, pkt_length - offset - 2)
+    offset = 0
+
+    if pack_type == 0 then -- Request
+
+        if payload:len() < 6 then
+            subtree:add_expert_info(PI_MALFORMED, PI_ERROR,
+                "HDLnk SDR UAV Select: request shorter than 6 bytes")
+            return
+        end
+        subtree:add_le (f.hd_link_uav_sel_dev_id,   payload(0, 4))
+        subtree:add_le (f.hd_link_uav_sel_dev_type, payload(4, 2))
+        offset = 6
+        if payload:len() > offset then
+            subtree:add (f.hd_link_uav_sel_padding, payload(offset, payload:len() - offset))
+            offset = payload:len()
+        end
+        if (payload:len() ~= UAV_SELECT_REQ_LEN) then
+            subtree:add_expert_info(PI_PROTOCOL, PI_WARN,
+                string.format("HDLnk SDR UAV Select: request %d bytes, expected %d",
+                    payload:len(), UAV_SELECT_REQ_LEN))
+        end
+
+    else -- Response
+
+        if payload:len() < 1 then
+            subtree:add_expert_info(PI_MALFORMED, PI_ERROR,
+                "HDLnk SDR UAV Select: response needs 1 byte")
+            return
+        end
+        subtree:add_le (f.hd_link_uav_sel_status, payload(0, 1))
+        offset = 1
+
+        if (payload:len() ~= offset) then
+            subtree:add_expert_info(PI_PROTOCOL, PI_WARN,
+                "HDLnk SDR UAV Select: Payload size different than expected")
+        end
+
+    end
+end
+
+-- ===========================================================================
 -- Registration
 -- ===========================================================================
 -- HD_LINK_UART_CMD_DISSECT is declared `local` in dji-dumlv1-proto.lua, so we
@@ -175,8 +337,10 @@ end
 if DJI_DUMLv1_CMD_DISSECT then
     local hd_link_dissect = DJI_DUMLv1_CMD_DISSECT[0x09]
     if hd_link_dissect then
+        hd_link_dissect[0x21] = hd_link_sdr_vt_config_dissector
+        hd_link_dissect[0xA7] = hd_link_sdr_uav_select_dissector
         hd_link_dissect[0xF6] = hd_link_channel_plan_dissector
-        print("DJI DUML v1 HD Link Extended Dissector loaded — 0xF6 (Channel Plan Push) registered")
+        print("DJI DUML v1 HD Link Extended Dissector loaded — 0x21 (SDR Vt Config), 0xA7 (UAV Select), 0xF6 (Channel Plan Push) registered")
     else
         print("Warning: DJI_DUMLv1_CMD_DISSECT[0x09] not found — HD Link ext not loaded")
     end

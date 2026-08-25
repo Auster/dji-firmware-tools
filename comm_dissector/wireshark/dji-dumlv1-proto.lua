@@ -112,6 +112,7 @@ DJI_DUMLv1_CMD_SET_TEXT = {
     [32] = 'NarrowBand',
     [34] = 'FlyC2',
     [60] = 'Payload SDK',
+    [80] = 'HG330 Audio', -- 0x50; HG330DS-family (uplink audio control)
     [238] = 'Recognize',
 }
 
@@ -234,6 +235,7 @@ local RC_UART_CMD_TEXT = {
     [0x57] = 'RC Quiry Ms Link Status', -- FD Push Connect Status Get
     [0x58] = 'RC Work Function Set', -- New Control Function Set
     [0x59] = 'RC Work Function Get',
+    [0x79] = 'RC TX Firmware Inquire', -- Pigeon multi-type list + active personality; see dji-dumlv1-rc-ext.lua
 	[0x98] = 'Follow Focus2 Get/Push',
     [0x99] = 'Follow Focus Info Set',
     [0xab] = 'RC Flow Control Get/Push', -- GetPushRcFlowControl
@@ -412,6 +414,10 @@ local HD_LINK_UART_CMD_TEXT = {
     [0x69] = 'HDLnk SDR Uplink Bandwidth Get', -- GetSdrUplinkBandwidth
     [0x71] = 'HDLnk Main Camera Bandwidth Percent Set',
     [0x72] = 'HDLnk Main Camera Bandwidth Percent Get',
+    [0xa3] = 'HDLnk SDR Uav Mode Set', -- DevicePigeonUavModeSet, sent to vt_air
+    [0xa4] = 'HDLnk SDR Mode Get', -- DevicePigeonUavModeQuery (vt_air) / GndModeQuery (vt_gnd)
+    [0xa5] = 'HDLnk SDR Gnd Mode Set', -- DevicePigeonGndModeSet
+    [0xa7] = 'HDLnk SDR UAV Select', -- also DevicePigeonUAVPasswordCheck; see dji-dumlv1-hdlink-ext.lua
     [0x81] = 'HDLnk SDR LTE Status Get/Push', -- GetPushSdrLteStatus
     [0xf0] = 'HDLnk Debug Video Set', -- SetDebugVideo
     [0xf6] = 'HDLnk Channel Plan Push', -- OFDM frequency-hop channel plan + quality (32-slot SoA)
@@ -635,6 +641,16 @@ local ADSB_UART_CMD_TEXT = {
     [0x17] = 'Push Avoidance Action Get ',
 }
 
+-- CMD_SET 0x12 is officially BVision; HG330DS-family repurposes it for a BLE accessory channel.
+local BVISION_UART_CMD_TEXT = {
+    [0x11] = 'BLE Device Set Num', -- HG330DS m1302 (sys_ble_device_set_num): BLE MAC + accessory count
+}
+
+-- CMD_SET 0x50 is HG330DS-family specific (audio uplink control).
+local HGAUDIO_UART_CMD_TEXT = {
+    [0x11] = 'Uplink Audio Switch', -- HG330DS m1302 (uplink_audio_event_callback)
+}
+
 -- NOTE: These were not found in CWD
 dofile(script_path .. 'dji-dumlv1-general.lua')
 dofile(script_path .. 'dji-dumlv1-camera.lua')
@@ -660,6 +676,7 @@ DJI_DUMLv1_CMD_TEXT = {
     [0x0f] = RTK_UART_CMD_TEXT,
     [0x10] = AUTO_UART_CMD_TEXT,
     [0x11] = ADSB_UART_CMD_TEXT,
+    [0x12] = BVISION_UART_CMD_TEXT,
     [0x15] = GLASS_UART_CMD_TEXT,
     [0x18] = MODULE4G_UART_CMD_TEXT,
     [0x19] = ONBOARDSDK_UART_CMD_TEXT,
@@ -667,6 +684,7 @@ DJI_DUMLv1_CMD_TEXT = {
     [0x20] = NARROWBAND_UART_CMD_TEXT,
     [0x22] = FLYC2_UART_CMD_TEXT,
     [0x3c] = PAYLOADSDK_UART_CMD_TEXT,
+    [0x50] = HGAUDIO_UART_CMD_TEXT,
     [0xee] = RECOGNIZE_UART_CMD_TEXT,
 }
 
@@ -3240,6 +3258,57 @@ local ADSB_UART_CMD_DISSECT = {
 
 }
 
+-- BVision (0x12) - BLE Device Set Num - 0x11 (HG330DS-family)
+-- Decoded from sys_ble_device_set_num (sys_platform_ac103.c). Incoming report carries the BLE
+-- accessory MAC and count. Sender-gated to 0x1302.
+
+f.bvision_ble_set_num_unknown0 = ProtoField.bytes ("dji_dumlv1.bvision_ble_set_num_unknown0", "Unknown0", base.SPACE)
+f.bvision_ble_set_num_mac = ProtoField.ether ("dji_dumlv1.bvision_ble_set_num_mac", "BLE MAC Addr")
+f.bvision_ble_set_num_count = ProtoField.uint8 ("dji_dumlv1.bvision_ble_set_num_count", "Accessory Num", base.DEC)
+
+local function bvision_ble_device_set_num_dissector(pkt_length, buffer, pinfo, subtree)
+    local offset = 11
+    local payload = buffer(offset, pkt_length - offset - 2)
+    offset = 0
+
+    if (payload:len() >= 13) then
+        subtree:add (f.bvision_ble_set_num_unknown0, payload(offset, 6))
+        offset = offset + 6
+        subtree:add (f.bvision_ble_set_num_mac, payload(offset, 6))
+        offset = offset + 6
+        subtree:add_le (f.bvision_ble_set_num_count, payload(offset, 1))
+        offset = offset + 1
+    end
+
+    if (payload:len() < offset) then subtree:add_expert_info(PI_PROTOCOL,PI_WARN,"BLE Device Set Num: Payload size different than expected") end
+end
+
+local BVISION_UART_CMD_DISSECT = {
+    [0x11] = bvision_ble_device_set_num_dissector,
+}
+
+-- HG Audio (0x50) - Uplink Audio Switch - 0x11 (HG330DS-family)
+-- Decoded from uplink_audio_event_callback (sys_platform_hg330ds.c). One byte enable/disable.
+
+f.hgaudio_uplink_switch = ProtoField.uint8 ("dji_dumlv1.hgaudio_uplink_switch", "Uplink Audio Switch", base.HEX)
+
+local function hgaudio_uplink_audio_switch_dissector(pkt_length, buffer, pinfo, subtree)
+    local offset = 11
+    local payload = buffer(offset, pkt_length - offset - 2)
+    offset = 0
+
+    if (payload:len() >= 1) then
+        subtree:add_le (f.hgaudio_uplink_switch, payload(offset, 1))
+        offset = offset + 1
+    end
+
+    if (payload:len() < offset) then subtree:add_expert_info(PI_PROTOCOL,PI_WARN,"Uplink Audio Switch: Payload size different than expected") end
+end
+
+local HGAUDIO_UART_CMD_DISSECT = {
+    [0x11] = hgaudio_uplink_audio_switch_dissector,
+}
+
 DJI_DUMLv1_CMD_DISSECT = {
     [0x00] = GENERAL_UART_CMD_DISSECT,
     [0x01] = SPECIAL_UART_CMD_DISSECT,
@@ -3258,7 +3327,9 @@ DJI_DUMLv1_CMD_DISSECT = {
     [0x0e] = DATA_LOG_UART_CMD_DISSECT,
     [0x0f] = RTK_UART_CMD_DISSECT,
     [0x10] = AUTO_UART_CMD_DISSECT,
-    [0x11] = ADSB_UART_CMD_DISSECT, 
+    [0x11] = ADSB_UART_CMD_DISSECT,
+    [0x12] = BVISION_UART_CMD_DISSECT,
+    [0x50] = HGAUDIO_UART_CMD_DISSECT,
 }
 
 -- Top level packet fields

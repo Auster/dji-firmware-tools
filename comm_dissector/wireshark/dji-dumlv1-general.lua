@@ -73,6 +73,7 @@ GENERAL_UART_CMD_TEXT = {
     [0x83] = 'SWARM Upgrade Request', -- verified in WM630; routed mobile <-> network
     [0x84] = 'SWARM Upgrade Negotiate', -- verified in WM630
     [0x85] = 'SWARM Upgrade Trigger', -- verified in WM630
+    [0xa3] = 'USB State', -- verified in HG330DS m1302 (sys_usb_state.c), registered by sys_platform_post_init
     [0xef] = 'Send Reserved Key',
     [0xf0] = 'Log Push',
     [0xf1] = 'Component Self Test State', -- The component is identified by sender field
@@ -1081,6 +1082,31 @@ local function general_query_device_info_dissector(pkt_length, buffer, pinfo, su
     end
 end
 
+-- General - USB State - 0xa3
+-- Sub-command based USB connection state notification. Registered by sys_platform_post_init
+-- (hardware/dji/service/system/common/sys_usb_state.c, sys_usb_state_handle).
+-- Supported in: HG330DS_FW_V01.07.0802_m1302 (eagle2)
+
+f.general_usb_state_sub_cmd = ProtoField.uint8 ("dji_dumlv1.general_usb_state_sub_cmd", "Sub Cmd", base.HEX, nil, nil, "0x01 = USB state push")
+f.general_usb_state_usb_state = ProtoField.uint8 ("dji_dumlv1.general_usb_state_usb_state", "USB State", base.HEX, nil, nil, "0x02 = connected/host")
+
+local function general_usb_state_dissector(pkt_length, buffer, pinfo, subtree)
+    local offset = 11
+    local payload = buffer(offset, pkt_length - offset - 2)
+    offset = 0
+
+    subtree:add_le (f.general_usb_state_sub_cmd, payload(offset, 1))
+    local sub_cmd = payload(offset, 1):le_uint()
+    offset = offset + 1
+
+    if (sub_cmd == 0x01) and (payload:len() >= offset + 1) then
+        subtree:add_le (f.general_usb_state_usb_state, payload(offset, 1))
+        offset = offset + 1
+    end
+
+    if (payload:len() < offset) then subtree:add_expert_info(PI_PROTOCOL,PI_WARN,"USB State: Payload size different than expected") end
+end
+
 GENERAL_UART_CMD_DISSECT = {
     [0x01] = general_version_inquiry_dissector,
     [0x07] = general_enter_loader_dissector,
@@ -1102,6 +1128,7 @@ GENERAL_UART_CMD_DISSECT = {
     [0x47] = general_power_state_dissector,
     [0x52] = general_set_gps_push_config_dissector,
     [0x81] = general_compn_id_dissector,
+    [0xa3] = general_usb_state_dissector,
     [0xf1] = general_compn_state_dissector,
     [0xff] = general_query_device_info_dissector,
 }

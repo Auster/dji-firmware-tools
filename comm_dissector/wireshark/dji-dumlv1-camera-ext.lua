@@ -67,10 +67,23 @@ enums.CAMERA_EXPOSURE_MODE_ENUM = {
 
 -- Focus Mode
 enums.CAMERA_FOCUS_MODE_ENUM = {
-    [0x00] = 'Manual Focus',
-    [0x01] = 'Auto Focus',
+    [0x00] = 'MF (Manual Focus)',
+    [0x01] = 'AF (Auto Focus)',
     [0x02] = 'Continuous AF',
     [0x03] = 'Unknown',
+}
+
+-- Raw Video / LCD Output Format (0xBD/0xBE) -- broadcast HDMI/SDI output format
+-- "Mode family" byte: how the Vout pipeline is driven
+enums.CAMERA_RAW_VIDEO_FORMAT_FAMILY_ENUM = {
+    [0x0a] = 'Broadcast',
+    [0x10] = 'Normal',
+}
+-- Video format code (byte appears twice in the struct: configured @2, active @8)
+-- TODO incomplete: sweep all broadcast formats in the app to fill this in
+enums.CAMERA_RAW_VIDEO_FORMAT_ENUM = {
+    [0x02] = '1080i50 (PAL)',
+    [0x06] = '720p60 (NTSC)',
 }
 
 -- White Balance Mode
@@ -166,9 +179,20 @@ f.camera_metering_mode = ProtoField.uint8 ("dji_dumlv1.camera_metering_mode", "M
 
 -- Focus Mode (0x24, 0x25)
 f.camera_focus_mode = ProtoField.uint8 ("dji_dumlv1.camera_focus_mode", "Focus Mode", base.HEX, enums.CAMERA_FOCUS_MODE_ENUM)
+f.camera_focus_mode_ret_code = ProtoField.uint8 ("dji_dumlv1.camera_focus_mode_ret_code", "Ret Code", base.HEX, nil, nil, "0x00 = OK")
 
 -- Aperture (0x26, 0x27)
 f.camera_aperture = ProtoField.uint16 ("dji_dumlv1.camera_aperture", "Aperture (x100)", base.DEC)
+f.camera_aperture_ret_code = ProtoField.uint8 ("dji_dumlv1.camera_aperture_ret_code", "Ret Code", base.HEX, nil, nil, "0x00 = OK")
+
+-- Raw Video / LCD Output Format (0xBD Set, 0xBE Get) -- 9-byte struct
+f.camera_raw_video_format_status = ProtoField.uint8 ("dji_dumlv1.camera_raw_video_format_status", "Status", base.HEX, nil, nil, "0x00 = OK")
+f.camera_raw_video_format_family = ProtoField.uint8 ("dji_dumlv1.camera_raw_video_format_family", "Mode Family", base.HEX, enums.CAMERA_RAW_VIDEO_FORMAT_FAMILY_ENUM)
+f.camera_raw_video_format_code = ProtoField.uint8 ("dji_dumlv1.camera_raw_video_format_code", "Video Format", base.HEX, enums.CAMERA_RAW_VIDEO_FORMAT_ENUM)
+f.camera_raw_video_format_reserved = ProtoField.bytes ("dji_dumlv1.camera_raw_video_format_reserved", "Reserved")
+f.camera_raw_video_format_cap0 = ProtoField.uint8 ("dji_dumlv1.camera_raw_video_format_cap0", "Cap/Flag 0", base.HEX)
+f.camera_raw_video_format_cap1 = ProtoField.uint8 ("dji_dumlv1.camera_raw_video_format_cap1", "Cap/Flag 1", base.HEX)
+f.camera_raw_video_format_code_active = ProtoField.uint8 ("dji_dumlv1.camera_raw_video_format_code_active", "Video Format (active)", base.HEX, enums.CAMERA_RAW_VIDEO_FORMAT_ENUM)
 
 -- Shutter Speed (0x28, 0x29)
 f.camera_shutter_time_s = ProtoField.uint8 ("dji_dumlv1.camera_shutter_time_s", "Shutter Seconds", base.DEC)
@@ -375,11 +399,19 @@ local function camera_metering_mode_dissector(pkt_length, buffer, pinfo, subtree
     end
 end
 
--- Focus Mode Dissector (0x24)
+-- Focus Mode Dissector (0x24 Set / 0x25 Get)
+-- Set request payload: [focus_mode]            (00 = MF, 01 = AF)
+-- Get response payload: [ret_code][focus_mode]  (ret_code 0x00 = OK)
 local function camera_focus_mode_dissector(pkt_length, buffer, pinfo, subtree)
     local offset = 11
     local payload = buffer(offset, pkt_length - offset - 2)
     offset = 0
+
+    -- Get response is prefixed with a return code; the Set request is the bare mode byte
+    if payload:len() >= 2 then
+        subtree:add_le (f.camera_focus_mode_ret_code, payload(offset, 1))
+        offset = offset + 1
+    end
 
     if payload:len() >= 1 then
         subtree:add_le (f.camera_focus_mode, payload(offset, 1))
@@ -387,14 +419,23 @@ local function camera_focus_mode_dissector(pkt_length, buffer, pinfo, subtree)
     end
 end
 
--- Aperture Dissector (0x26)
+-- Aperture Dissector (0x26 Set / 0x27 Get)
+-- Set request payload: [aperture_x100]              (uint16 LE, f-number * 100; e.g. 0x00AA = 1.7)
+-- Get response payload: [ret_code][aperture_x100]   (ret_code 0x00 = OK)
 local function camera_aperture_dissector(pkt_length, buffer, pinfo, subtree)
     local offset = 11
     local payload = buffer(offset, pkt_length - offset - 2)
     offset = 0
 
-    if payload:len() >= 2 then
-        subtree:add_le (f.camera_aperture, payload(offset, 2))
+    -- Get response is prefixed with a return code; the Set request is the bare aperture value
+    if payload:len() >= 3 then
+        subtree:add_le (f.camera_aperture_ret_code, payload(offset, 1))
+        offset = offset + 1
+    end
+
+    if payload:len() >= offset + 2 then
+        local item = subtree:add_le (f.camera_aperture, payload(offset, 2))
+        item:append_text (string.format(" (f/%.1f)", payload(offset, 2):le_uint() / 100))
         offset = offset + 2
     end
 end
@@ -676,6 +717,38 @@ local function camera_stream_source_dissector(pkt_length, buffer, pinfo, subtree
     end
 end
 
+-- Raw Video / LCD Output Format Dissector (0xBD Set / 0xBE Get)
+-- The broadcast HDMI/SDI output format. Get response is 9 bytes:
+--   [status][family][format][00 01 00][cap0][cap1][format]
+-- The format code is repeated at offset 2 (configured) and offset 8 (active).
+-- Observed: family 0x0A=Broadcast / 0x10=Normal; format 0x02=1080i50, 0x06=720p60.
+local function camera_raw_video_format_dissector(pkt_length, buffer, pinfo, subtree)
+    local offset = 11
+    local payload = buffer(offset, pkt_length - offset - 2)
+    offset = 0
+
+    if payload:len() >= 9 then
+        subtree:add_le (f.camera_raw_video_format_status, payload(offset, 1))
+        offset = offset + 1
+        subtree:add_le (f.camera_raw_video_format_family, payload(offset, 1))
+        offset = offset + 1
+        subtree:add_le (f.camera_raw_video_format_code, payload(offset, 1))
+        offset = offset + 1
+        subtree:add (f.camera_raw_video_format_reserved, payload(offset, 3))
+        offset = offset + 3
+        subtree:add_le (f.camera_raw_video_format_cap0, payload(offset, 1))
+        offset = offset + 1
+        subtree:add_le (f.camera_raw_video_format_cap1, payload(offset, 1))
+        offset = offset + 1
+        subtree:add_le (f.camera_raw_video_format_code_active, payload(offset, 1))
+        offset = offset + 1
+    elseif payload:len() >= 1 then
+        -- Set request / short form: bare format code
+        subtree:add_le (f.camera_raw_video_format_code, payload(offset, 1))
+        offset = offset + 1
+    end
+end
+
 --------------------------------------------------------------------------------
 -- Register extended dissectors to the main CAMERA_UART_CMD_DISSECT table
 --------------------------------------------------------------------------------
@@ -747,6 +820,10 @@ if CAMERA_UART_CMD_DISSECT then
     -- Stream commands
     CAMERA_UART_CMD_DISSECT[0x90] = camera_stream_source_dissector
     CAMERA_UART_CMD_DISSECT[0x91] = camera_stream_source_dissector
+
+    -- Raw video / LCD output format (broadcast HDMI/SDI)
+    CAMERA_UART_CMD_DISSECT[0xBD] = camera_raw_video_format_dissector
+    CAMERA_UART_CMD_DISSECT[0xBE] = camera_raw_video_format_dissector
 
     print("DJI DUMLv1 Camera Extension: Added 42 new dissectors")
 else

@@ -56,7 +56,7 @@ GIMBAL_UART_CMD_TEXT = {
     [0x57] = 'Handheld Stick State Get/Push',
     [0x58] = 'Handheld Stick Control Set', -- Handheld Stick Control Enable
     [0x66] = 'Gimbal TBD 66', -- present in zv902 commands.json
-    [0x69] = 'Gimbal TBD 69',
+    [0x69] = 'Input Report', -- HG330DS m1302: HID key/touch report (sys_event_input_report); product-specific (ronin: auto movement)
 }
 
 -- Gimbal - Gimbal Control - 0x01
@@ -1672,22 +1672,66 @@ local function gimbal_tbd_66_dissector(pkt_length, buffer, pinfo, subtree)
     if (payload:len() ~= offset) then subtree:add_expert_info(PI_PROTOCOL,PI_WARN,"Gimbal TBD 66: Payload size different than expected") end
 end
 
--- Gimbal - Gimbal TBD 69 - 0x69
--- Description: TODO. Undocumented; observed in capture traffic for CMD_SET 0x04.
--- Supported in: UNKNOWN
+-- Gimbal - Input Report - 0x69
+-- HID input report (key / touchscreen) forwarded from an attached accessory (dongle/MCU).
+-- Decoded from sys_event_input_report (hardware/dji/service/system/products/sys_platform_ac103.c):
+--   input_type==2 -> key event: [keycode]; input_type==4 -> touch event: [action][x/y...]
+--   (action 1/2 = down, 3 = up). Meaning of cmd 0x69 in CMD_SET 0x04 is product-specific
+--   (on Ronin it is auto-movement); this decode is for HG330DS-family HID input.
+-- Supported in: HG330DS_FW_V01.07.0802_m1302 (eagle2)
 
-f.gimbal_tbd_69_unknown0 = ProtoField.int8 ("dji_dumlv1.gimbal_tbd_69_unknown0", "Unknown0", base.DEC, nil, nil)
+local GIMBAL_INPUT_REPORT_TYPE_ENUM = {
+    [2] = 'Key',
+    [4] = 'Touch',
+}
+local GIMBAL_INPUT_REPORT_TOUCH_ACTION_ENUM = {
+    [1] = 'Down',
+    [2] = 'Down',
+    [3] = 'Up',
+}
 
-local function gimbal_tbd_69_dissector(pkt_length, buffer, pinfo, subtree)
+f.gimbal_input_report_unknown0 = ProtoField.uint16 ("dji_dumlv1.gimbal_input_report_unknown0", "Unknown0", base.HEX)
+f.gimbal_input_report_type = ProtoField.uint16 ("dji_dumlv1.gimbal_input_report_type", "Input Type", base.DEC, GIMBAL_INPUT_REPORT_TYPE_ENUM, nil)
+f.gimbal_input_report_keycode = ProtoField.uint8 ("dji_dumlv1.gimbal_input_report_keycode", "Key Code", base.HEX)
+f.gimbal_input_report_touch_action = ProtoField.uint8 ("dji_dumlv1.gimbal_input_report_touch_action", "Touch Action", base.DEC, GIMBAL_INPUT_REPORT_TOUCH_ACTION_ENUM, nil)
+f.gimbal_input_report_touch_data = ProtoField.bytes ("dji_dumlv1.gimbal_input_report_touch_data", "Touch Data", base.SPACE)
+
+local function gimbal_input_report_dissector(pkt_length, buffer, pinfo, subtree)
     local offset = 11
     local payload = buffer(offset, pkt_length - offset - 2)
     offset = 0
 
-    --subtree:add_le (f.gimbal_tbd_69_unknown0, payload(offset, 1))
-    --offset = offset + 1
+    if (payload:len() < 4) then
+        subtree:add_expert_info(PI_PROTOCOL,PI_WARN,"Input Report: Payload size different than expected")
+        return
+    end
 
-    if (offset ~= 0) then subtree:add_expert_info(PI_MALFORMED,PI_ERROR,"Gimbal TBD 69: Offset does not match - internal inconsistency") end
-    if (payload:len() ~= offset) then subtree:add_expert_info(PI_PROTOCOL,PI_WARN,"Gimbal TBD 69: Payload size different than expected") end
+    subtree:add_le (f.gimbal_input_report_unknown0, payload(offset, 2))
+    offset = offset + 2
+
+    subtree:add_le (f.gimbal_input_report_type, payload(offset, 2))
+    local input_type = payload(offset, 2):le_uint()
+    offset = offset + 2
+
+    if (input_type == 2) then
+        if (payload:len() >= offset + 1) then
+            subtree:add_le (f.gimbal_input_report_keycode, payload(offset, 1))
+            offset = offset + 1
+        end
+    elseif (input_type == 4) then
+        -- touch: skip 1 reserved byte to reach action at payload[5]
+        if (payload:len() >= offset + 2) then
+            offset = offset + 1
+            subtree:add_le (f.gimbal_input_report_touch_action, payload(offset, 1))
+            offset = offset + 1
+            if (payload:len() > offset) then
+                subtree:add (f.gimbal_input_report_touch_data, payload(offset, payload:len() - offset))
+                offset = payload:len()
+            end
+        end
+    end
+
+    if (payload:len() < offset) then subtree:add_expert_info(PI_PROTOCOL,PI_WARN,"Input Report: Payload size different than expected") end
 end
 
 GIMBAL_UART_CMD_DISSECT = {
@@ -1736,5 +1780,5 @@ GIMBAL_UART_CMD_DISSECT = {
     [0x57] = gimbal_handheld_stick_state_get_dissector,
     [0x58] = gimbal_handheld_stick_control_set_dissector,
     [0x66] = gimbal_tbd_66_dissector,
-    [0x69] = gimbal_tbd_69_dissector,
+    [0x69] = gimbal_input_report_dissector,
 }

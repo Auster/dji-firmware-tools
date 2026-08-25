@@ -45,6 +45,11 @@ dofile_if_exists(dji_script_path .. 'dji-dumlv1-camera-ext.lua')
 dofile_if_exists(dji_script_path .. 'dji-dumlv1-gimbal-ext.lua')
 dofile_if_exists(dji_script_path .. 'dji-dumlv1-battery-ext.lua')
 dofile_if_exists(dji_script_path .. 'dji-dumlv1-hdlink-ext.lua')
+dofile_if_exists(dji_script_path .. 'dji-dumlv1-rc-ext.lua')
+dofile_if_exists(dji_script_path .. 'dji-dumlv1-gimbal-followfocus-ext.lua')
+
+-- Distinct (non-DUML) protocols
+dofile_if_exists(dji_script_path .. 'dji-sdr-cp-proto.lua')
 
 dofile(dji_script_path .. 'dji-p3-flyrec-proto.lua')
 dofile(dji_script_path .. 'dji-p3-batt-proto.lua')
