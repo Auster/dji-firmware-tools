@@ -329,6 +329,277 @@ local function hd_link_sdr_uav_select_dissector(pkt_length, buffer, pinfo, subtr
 end
 
 -- ===========================================================================
+-- HD Link - HDLnk Link Mode Push - 0x43
+-- ===========================================================================
+--
+-- Unsolicited single-byte push from the ground unit while a wireless link is
+-- carrying traffic. It stops when the peer goes away, so together with the
+-- 0xF6 channel-plan push it is one of the two cheap "link is alive" signals
+-- the ground unit emits without being asked.
+--
+--   Offset  Size  Description
+--   ------  ----  ----------------------------------------------------------
+--   0       1     Link mode
+--
+-- The mode byte is not decoded: the value set has not been pinned down, and
+-- the radio service exposes no log line that names them, so it is reported
+-- raw rather than guessed at.
+
+f.hd_link_link_mode = ProtoField.uint8 ("dji_dumlv1.hd_link_link_mode",
+    "Link Mode", base.DEC, nil, nil, "Value set not yet identified")
+
+local function hd_link_link_mode_dissector(pkt_length, buffer, pinfo, subtree)
+    local offset = 11
+    local payload = buffer(offset, pkt_length - offset - 2)
+
+    if payload:len() < 1 then
+        subtree:add_expert_info(PI_MALFORMED, PI_ERROR,
+            "HDLnk Link Mode: needs 1 byte")
+        return
+    end
+
+    subtree:add_le (f.hd_link_link_mode, payload(0, 1))
+
+    if (payload:len() ~= 1) then
+        subtree:add_expert_info(PI_PROTOCOL, PI_NOTE,
+            string.format("HDLnk Link Mode: payload %d bytes, expected 1", payload:len()))
+    end
+end
+
+-- ===========================================================================
+-- HD Link - HDLnk SDR DFS Frequency Disable - 0x76
+-- ===========================================================================
+--
+-- Aimed at the air side (vt_air, type 0x09). Built by the GUI in
+-- DeviceSDRDebugPigeonDfsFrepDisable, which leaves the first two bytes zero
+-- and carries the flag in the third.
+--
+--   Offset  Size  Description
+--   ------  ----  ----------------------------------------------------------
+--   0       2     Reserved (zero in every frame the GUI builds)
+--   1+2     1     Disable flag (0 = DFS frequencies allowed, 1 = disabled)
+--
+-- Layout is taken from the GUI handler rather than a capture, so the split
+-- between the reserved field and the flag is inferred, not confirmed on the
+-- wire. Disabling DFS keeps the hop pool off the radar-sharing channels,
+-- which shows up as those entries losing their DFS flag in the 0xF6 plan.
+
+f.hd_link_dfs_reserved = ProtoField.uint16("dji_dumlv1.hd_link_dfs_reserved",
+    "Reserved", base.HEX, nil, nil, "Zero in frames built by the GUI")
+f.hd_link_dfs_disable  = ProtoField.uint8 ("dji_dumlv1.hd_link_dfs_disable",
+    "DFS Disable", base.DEC, nil, nil, "1 disables use of DFS frequencies")
+f.hd_link_dfs_status   = ProtoField.uint8 ("dji_dumlv1.hd_link_dfs_status",
+    "Return Code", base.HEX, nil, nil, "0 means success")
+
+local DFS_FREQ_DISABLE_REQ_LEN = 3
+
+local function hd_link_dfs_freq_disable_dissector(pkt_length, buffer, pinfo, subtree)
+    local pack_type = bit32.rshift(bit32.band(buffer(8,1):uint(), 0x80), 7)
+
+    local offset = 11
+    local payload = buffer(offset, pkt_length - offset - 2)
+
+    if pack_type == 0 then -- Request
+
+        if payload:len() < DFS_FREQ_DISABLE_REQ_LEN then
+            subtree:add_expert_info(PI_MALFORMED, PI_ERROR,
+                string.format("HDLnk SDR DFS Frequency Disable: request shorter than %d bytes",
+                    DFS_FREQ_DISABLE_REQ_LEN))
+            return
+        end
+        subtree:add_le (f.hd_link_dfs_reserved, payload(0, 2))
+        subtree:add_le (f.hd_link_dfs_disable,  payload(2, 1))
+
+        if (payload:len() ~= DFS_FREQ_DISABLE_REQ_LEN) then
+            subtree:add_expert_info(PI_PROTOCOL, PI_NOTE,
+                string.format("HDLnk SDR DFS Frequency Disable: request %d bytes, expected %d",
+                    payload:len(), DFS_FREQ_DISABLE_REQ_LEN))
+        end
+
+    else -- Response
+
+        if payload:len() < 1 then
+            subtree:add_expert_info(PI_MALFORMED, PI_ERROR,
+                "HDLnk SDR DFS Frequency Disable: response needs 1 byte")
+            return
+        end
+        subtree:add_le (f.hd_link_dfs_status, payload(0, 1))
+
+        if (payload:len() ~= 1) then
+            subtree:add_expert_info(PI_PROTOCOL, PI_NOTE,
+                "HDLnk SDR DFS Frequency Disable: Payload size different than expected")
+        end
+
+    end
+end
+
+-- ===========================================================================
+-- HD Link - HDLnk Mode Get / Set - 0xA3, 0xA4, 0xA5
+-- ===========================================================================
+--
+-- Three commands share one mode byte, split by direction and target:
+--
+--   0xA3  set, addressed to vt_air (type 0x09)  - UAV mode
+--   0xA4  get, addressed to either side         - answered by whoever is asked
+--   0xA5  set, addressed to vt_gnd (type 0x0E)  - ground mode
+--
+--   Set request:   [mode:u8]        Set response:  [ret:u8]
+--   Get request:   empty            Get response:  [ret:u8][mode:u8]
+--
+-- Note that 0xA4 carries no indication of which side answered — the ground
+-- and air units share the command id, so the source address of the response
+-- is the only thing that distinguishes them. The air side only answers while
+-- a link is up, so an unanswered 0xA4 to vt_air is itself informative.
+--
+-- Layouts come from the GUI handlers rather than captures; the mode values
+-- themselves are not decoded for the same reason as 0x43.
+
+f.hd_link_mode        = ProtoField.uint8 ("dji_dumlv1.hd_link_mode",
+    "Mode", base.DEC, nil, nil, "Value set not yet identified")
+f.hd_link_mode_status = ProtoField.uint8 ("dji_dumlv1.hd_link_mode_status",
+    "Return Code", base.HEX, nil, nil, "0 means success")
+
+-- Shared by 0xA3 and 0xA5: request carries the mode, response a return code.
+local function hd_link_mode_set_dissector(pkt_length, buffer, pinfo, subtree)
+    local pack_type = bit32.rshift(bit32.band(buffer(8,1):uint(), 0x80), 7)
+
+    local offset = 11
+    local payload = buffer(offset, pkt_length - offset - 2)
+
+    if pack_type == 0 then -- Request
+
+        if payload:len() < 1 then
+            subtree:add_expert_info(PI_MALFORMED, PI_ERROR,
+                "HDLnk Mode Set: request needs 1 byte")
+            return
+        end
+        subtree:add_le (f.hd_link_mode, payload(0, 1))
+
+        if (payload:len() ~= 1) then
+            subtree:add_expert_info(PI_PROTOCOL, PI_NOTE,
+                string.format("HDLnk Mode Set: request %d bytes, expected 1", payload:len()))
+        end
+
+    else -- Response
+
+        if payload:len() < 1 then
+            subtree:add_expert_info(PI_MALFORMED, PI_ERROR,
+                "HDLnk Mode Set: response needs 1 byte")
+            return
+        end
+        subtree:add_le (f.hd_link_mode_status, payload(0, 1))
+
+        if (payload:len() ~= 1) then
+            subtree:add_expert_info(PI_PROTOCOL, PI_NOTE,
+                "HDLnk Mode Set: Payload size different than expected")
+        end
+
+    end
+end
+
+local function hd_link_mode_get_dissector(pkt_length, buffer, pinfo, subtree)
+    local pack_type = bit32.rshift(bit32.band(buffer(8,1):uint(), 0x80), 7)
+
+    local offset = 11
+    local payload = buffer(offset, pkt_length - offset - 2)
+
+    if pack_type == 0 then -- Request carries no payload
+        if payload:len() ~= 0 then
+            subtree:add_expert_info(PI_PROTOCOL, PI_NOTE,
+                "HDLnk Mode Get: request expected to be empty")
+        end
+        return
+    end
+
+    if payload:len() < 2 then
+        subtree:add_expert_info(PI_MALFORMED, PI_ERROR,
+            "HDLnk Mode Get: response shorter than 2 bytes")
+        return
+    end
+
+    subtree:add_le (f.hd_link_mode_status, payload(0, 1))
+    subtree:add_le (f.hd_link_mode,        payload(1, 1))
+
+    if (payload:len() ~= 2) then
+        subtree:add_expert_info(PI_PROTOCOL, PI_NOTE,
+            "HDLnk Mode Get: Payload size different than expected")
+    end
+end
+
+-- ===========================================================================
+-- HD Link - HDLnk Ust Restore - 0xEE
+-- ===========================================================================
+--
+-- Restores the ground unit's user settings to defaults. The GUI sends a fixed
+-- five-byte payload and resets its own local state alongside it, so a host
+-- issuing this should expect the unit's settings to change underneath any
+-- view it has cached.
+--
+--   Offset  Size  Description
+--   ------  ----  ----------------------------------------------------------
+--   0       1     Zero
+--   1       1     Restore argument (0x0A in every frame the GUI builds)
+--   2       3     Zero
+--
+-- Payload is `00 0A 00 00 00` verbatim; whether the 0x0A selects a scope of
+-- restore or is simply a constant is not known, so it is surfaced as its own
+-- field rather than folded into the padding.
+
+f.hd_link_ust_restore_arg     = ProtoField.uint8 ("dji_dumlv1.hd_link_ust_restore_arg",
+    "Restore Argument", base.HEX, nil, nil, "0x0A in frames built by the GUI")
+f.hd_link_ust_restore_padding = ProtoField.bytes ("dji_dumlv1.hd_link_ust_restore_padding",
+    "Padding", base.SPACE)
+f.hd_link_ust_restore_status  = ProtoField.uint8 ("dji_dumlv1.hd_link_ust_restore_status",
+    "Return Code", base.HEX, nil, nil, "0 means success")
+
+local UST_RESTORE_REQ_LEN = 5
+
+local function hd_link_ust_restore_dissector(pkt_length, buffer, pinfo, subtree)
+    local pack_type = bit32.rshift(bit32.band(buffer(8,1):uint(), 0x80), 7)
+
+    local offset = 11
+    local payload = buffer(offset, pkt_length - offset - 2)
+    offset = 0
+
+    if pack_type == 0 then -- Request
+
+        if payload:len() < 2 then
+            subtree:add_expert_info(PI_MALFORMED, PI_ERROR,
+                "HDLnk Ust Restore: request shorter than 2 bytes")
+            return
+        end
+        subtree:add_le (f.hd_link_ust_restore_arg, payload(1, 1))
+        offset = 2
+        if payload:len() > offset then
+            subtree:add (f.hd_link_ust_restore_padding, payload(offset, payload:len() - offset))
+            offset = payload:len()
+        end
+
+        if (payload:len() ~= UST_RESTORE_REQ_LEN) then
+            subtree:add_expert_info(PI_PROTOCOL, PI_NOTE,
+                string.format("HDLnk Ust Restore: request %d bytes, expected %d",
+                    payload:len(), UST_RESTORE_REQ_LEN))
+        end
+
+    else -- Response
+
+        if payload:len() < 1 then
+            subtree:add_expert_info(PI_MALFORMED, PI_ERROR,
+                "HDLnk Ust Restore: response needs 1 byte")
+            return
+        end
+        subtree:add_le (f.hd_link_ust_restore_status, payload(0, 1))
+        offset = 1
+
+        if (payload:len() ~= offset) then
+            subtree:add_expert_info(PI_PROTOCOL, PI_NOTE,
+                "HDLnk Ust Restore: Payload size different than expected")
+        end
+
+    end
+end
+
+-- ===========================================================================
 -- Registration
 -- ===========================================================================
 -- HD_LINK_UART_CMD_DISSECT is declared `local` in dji-dumlv1-proto.lua, so we
@@ -338,9 +609,15 @@ if DJI_DUMLv1_CMD_DISSECT then
     local hd_link_dissect = DJI_DUMLv1_CMD_DISSECT[0x09]
     if hd_link_dissect then
         hd_link_dissect[0x21] = hd_link_sdr_vt_config_dissector
+        hd_link_dissect[0x43] = hd_link_link_mode_dissector
+        hd_link_dissect[0x76] = hd_link_dfs_freq_disable_dissector
+        hd_link_dissect[0xA3] = hd_link_mode_set_dissector
+        hd_link_dissect[0xA4] = hd_link_mode_get_dissector
+        hd_link_dissect[0xA5] = hd_link_mode_set_dissector
         hd_link_dissect[0xA7] = hd_link_sdr_uav_select_dissector
+        hd_link_dissect[0xEE] = hd_link_ust_restore_dissector
         hd_link_dissect[0xF6] = hd_link_channel_plan_dissector
-        print("DJI DUML v1 HD Link Extended Dissector loaded — 0x21 (SDR Vt Config), 0xA7 (UAV Select), 0xF6 (Channel Plan Push) registered")
+        print("DJI DUML v1 HD Link Extended Dissector loaded — 0x21 (SDR Vt Config), 0x43 (Link Mode Push), 0x76 (DFS Freq Disable), 0xA3/0xA5 (UAV/GND Mode Set), 0xA4 (Mode Get), 0xA7 (UAV Select), 0xEE (Ust Restore), 0xF6 (Channel Plan Push) registered")
     else
         print("Warning: DJI_DUMLv1_CMD_DISSECT[0x09] not found — HD Link ext not loaded")
     end
