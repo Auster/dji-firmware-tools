@@ -31,3 +31,4 @@ env/
 
 CLAUDE.md
 dji_bin/
+/libusb0.dll
