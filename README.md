@@ -38,7 +38,7 @@ The tools can be used as command line version of DJI Assistant software,
 which also allows to change parameters for platforms which lacks such
 OEM software or where it has the advanced functions locked.
 
-Flight Controllers from DJI define hunderds of parameters which affect their
+Flight Controllers from DJI define hundreds of parameters which affect their
 behavior. These can be modified by just sending a command to the drone,
 as long as the new value is within limits accepted by FC firmware.
 
@@ -207,7 +207,7 @@ Example of mounting Root Filesystem partition from Ambarella firmware for *Phant
 
 ### arm_bin2elf.py
 
-Tool which wrapps binary executable ARM images with ELF header. If a firmware
+Tool which wraps binary executable ARM images with ELF header. If a firmware
 contains binary image of executable file, this tool can rebuild ELF header for it.
 The ELF format can be then easily disassembled, as most debuggers can read ELF files.
 Note that using this tool on encrypted firmwares will not result in useable ELF.
@@ -501,6 +501,25 @@ two gimbal routines above are supported for this selector. Successful service
 calibration does not establish that all post-repair camera/gimbal faults
 have cleared.
 
+For Mini 3 gimbal calibration, select `MINI3` (product code `WM163`) with the
+same two routines, using the serial port of the aircraft (not `--bulk`).
+For example, on Linux:
+
+```python3 comm_og_service_tool.py --port /dev/ttyACM0 -vv MINI3 GimbalCalib JointCoarse```
+
+The Mini 3 offers its serial port only while it boots: about 10 seconds after
+being connected, it switches USB to camera mass storage, unless it detects
+DJI Assistant. If the aircraft is already on and connected as mass storage,
+power it off first. Start the command, then power on the aircraft and connect
+USB right away; the tool waits for the port, sends the request DJI Assistant
+uses to keep the serial port, and waits for start-up to finish before
+calibrating. The aircraft then stays in serial mode, so the second routine can
+be run without repeating this. On 2 of 12 cold starts during testing, the
+aircraft did not answer that request and switched to mass storage anyway;
+the tool then stops before calibrating, and the procedure can be repeated. JointCoarse took approximately 8 seconds and
+LinearHall approximately 49 seconds on the tested Mini 3 (FC V03.04.11.34,
+Linux). As with `AIR3`, only the two gimbal routines are supported.
+
 Example of listing Flight Controller Parameters 200-300 on Ph3 Pro to CSV format:
 
 ```./comm_og_service_tool.py --port /dev/ttyUSB0 P3X FlycParam list --start=200 --count=100 --fmt=csv```
@@ -573,10 +592,10 @@ The tests are prepared to be used with `pytest`. Example of executing all tests:
 ```pytest tests -rsx --full-scope --log-cli-level=INFO```
 
 The `--full-scope` option makes the tests execute on all known binaries, rather
-that on a selection used for continous integration. The CI tests are selective
+that on a selection used for continuous integration. The CI tests are selective
 to make sure the automatic testing ends in reasonable time.
 
-Remeber that the tests will only run on binaries placed in proper sub-folder
+Remember that the tests will only run on binaries placed in proper sub-folder
 of the `fw_packages` folder. Valid names of sub-folders can be easily found
 within the test scripts. If no firmware binaries are put to the folder,
 all firmware extraction tests will be skipped.

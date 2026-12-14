@@ -440,7 +440,7 @@ local MBINO_UART_CMD_TEXT = {
     [0x19] = 'Eye Flat Check',
     [0x1d] = 'Eye Fixed Wing Ctrl',
     [0x1e] = 'Eye Fixed Wing Status Push',
-    [0x20] = 'Eye Marquee Push',
+    [0x20] = 'Eye Tracking Select / Marquee',
     [0x21] = 'Eye Tracking Cnf Cancel',
     [0x22] = 'Eye Move Marquee Push',
     [0x23] = 'Eye Tracking Status Push',
@@ -463,6 +463,10 @@ local MBINO_UART_CMD_TEXT = {
     [0x46] = 'Eye RC Packet',
     [0x47] = 'Eye Set Buffer Config',
     [0x48] = 'Eye Get Buffer Config',
+    [0x94] = 'Eye Multi Tracking Start',
+    [0x95] = 'Eye Multi Tracking Targets Push',
+    [0x96] = 'Eye Multi Tracking State Push',
+    [0x97] = 'Eye Multi Tracking Stop',
     [0xa3] = 'Eye Enable SDK Func',
     [0xa4] = 'Eye Detection Msg Push',
     [0xa5] = 'Eye Get SDK Func',
@@ -493,6 +497,8 @@ local SIM_UART_CMD_TEXT = {
 }
 
 local ESC_UART_CMD_TEXT = {
+    [0xa1] = 'ESC Unknown A1', -- answered with motor-related values; no known requester in the FC
+    [0xb0] = 'ESC Mute Set',
 }
 
 BATTERY_UART_CMD_TEXT = {
@@ -2029,6 +2035,37 @@ local function mbino_flat_check_dissector(pkt_length, buffer, pinfo, subtree)
     if (payload:len() ~= offset) then subtree:add_expert_info(PI_PROTOCOL,PI_WARN,"Eye Flat Check: Payload size different than expected") end
 end
 
+-- Mono/Binocular - Eye Tracking Select - 0x20
+-- Observed on a Mavic 2 Zoom: mode, normalized center/size, reserved byte,
+-- uint16 LE selection session ID, and a final flag. The session ID is not
+-- the target index later reported by 0x95 and sent to 0x94.
+
+f.mbino_track_select_mode = ProtoField.uint8 ("dji_dumlv1.mbino_track_select_mode", "Track Mode", base.DEC)
+f.mbino_track_select_center_x = ProtoField.float ("dji_dumlv1.mbino_track_select_center_x", "Center X", base.DEC)
+f.mbino_track_select_center_y = ProtoField.float ("dji_dumlv1.mbino_track_select_center_y", "Center Y", base.DEC)
+f.mbino_track_select_width = ProtoField.float ("dji_dumlv1.mbino_track_select_width", "Width", base.DEC)
+f.mbino_track_select_height = ProtoField.float ("dji_dumlv1.mbino_track_select_height", "Height", base.DEC)
+f.mbino_track_select_reserved = ProtoField.uint8 ("dji_dumlv1.mbino_track_select_reserved", "Reserved", base.HEX)
+f.mbino_track_select_session_id = ProtoField.uint16 ("dji_dumlv1.mbino_track_select_session_id", "Selection Session ID", base.DEC)
+f.mbino_track_select_flag = ProtoField.uint8 ("dji_dumlv1.mbino_track_select_flag", "Selection Flag", base.HEX)
+
+local function mbino_track_select_dissector(pkt_length, buffer, pinfo, subtree)
+    local payload = buffer(11, pkt_length - 13)
+    if bit32.band(buffer(8, 1):uint(), 0x80) ~= 0 then return end -- ACK
+    if payload:len() ~= 21 then
+        subtree:add_expert_info(PI_PROTOCOL, PI_WARN, "Eye Tracking Select: Expected 21-byte request")
+        return
+    end
+    subtree:add(f.mbino_track_select_mode, payload(0, 1))
+    subtree:add_le(f.mbino_track_select_center_x, payload(1, 4))
+    subtree:add_le(f.mbino_track_select_center_y, payload(5, 4))
+    subtree:add_le(f.mbino_track_select_width, payload(9, 4))
+    subtree:add_le(f.mbino_track_select_height, payload(13, 4))
+    subtree:add(f.mbino_track_select_reserved, payload(17, 1))
+    subtree:add_le(f.mbino_track_select_session_id, payload(18, 2))
+    subtree:add(f.mbino_track_select_flag, payload(20, 1))
+end
+
 -- Mono/Binocular - Eye Tracking Status Push - 0x23
 
 enums.MBINO_TRACK_STATUS_RECT_MODE_TRACK_MODE_ENUM = {
@@ -2676,6 +2713,81 @@ local function mbino_precise_landing_energy_dissector(pkt_length, buffer, pinfo,
     if (payload:len() ~= offset) then subtree:add_expert_info(PI_PROTOCOL,PI_WARN,"Eye Precise Landing Energy: Payload size different than expected") end
 end
 
+-- Mavic 2 multi-target ActiveTrack push. Each 0x95 entry is 19 bytes:
+-- target index, mode, four normalized float32 values, and target type.
+-- The mode values 5 before GO and 3 during GO were observed, but their
+-- general meaning is not established; display the raw number.
+
+f.mbino_multi_targets_count = ProtoField.uint8 ("dji_dumlv1.mbino_multi_targets_count", "Target Count", base.DEC)
+f.mbino_multi_target_index = ProtoField.uint8 ("dji_dumlv1.mbino_multi_target_index", "Target Index", base.DEC)
+f.mbino_multi_target_mode = ProtoField.uint8 ("dji_dumlv1.mbino_multi_target_mode", "Target Mode", base.DEC)
+f.mbino_multi_target_center_x = ProtoField.float ("dji_dumlv1.mbino_multi_target_center_x", "Center X", base.DEC)
+f.mbino_multi_target_center_y = ProtoField.float ("dji_dumlv1.mbino_multi_target_center_y", "Center Y", base.DEC)
+f.mbino_multi_target_width = ProtoField.float ("dji_dumlv1.mbino_multi_target_width", "Width", base.DEC)
+f.mbino_multi_target_height = ProtoField.float ("dji_dumlv1.mbino_multi_target_height", "Height", base.DEC)
+f.mbino_multi_target_type = ProtoField.uint8 ("dji_dumlv1.mbino_multi_target_type", "Target Type", base.DEC, enums.MBINO_TRACK_STATUS_TARGET_TYPE_TARGET_OBJ_TYPE_ENUM)
+
+local function mbino_multi_targets_dissector(pkt_length, buffer, pinfo, subtree)
+    if bit32.band(buffer(8, 1):uint(), 0x80) ~= 0 then return end -- ACK
+    local payload = buffer(11, pkt_length - 13)
+    if payload:len() < 1 then return end
+    local count = payload(0, 1):uint()
+    subtree:add(f.mbino_multi_targets_count, payload(0, 1))
+    if payload:len() < 1 + 19 * count then
+        subtree:add_expert_info(PI_PROTOCOL, PI_WARN, "Eye Multi Tracking Targets: Truncated target list")
+        return
+    end
+    for i = 0, count - 1 do
+        local pos = 1 + 19 * i
+        local target = subtree:add(payload(pos, 19), "Target " .. i)
+        target:add(f.mbino_multi_target_index, payload(pos, 1))
+        target:add(f.mbino_multi_target_mode, payload(pos + 1, 1))
+        target:add_le(f.mbino_multi_target_center_x, payload(pos + 2, 4))
+        target:add_le(f.mbino_multi_target_center_y, payload(pos + 6, 4))
+        target:add_le(f.mbino_multi_target_width, payload(pos + 10, 4))
+        target:add_le(f.mbino_multi_target_height, payload(pos + 14, 4))
+        target:add(f.mbino_multi_target_type, payload(pos + 18, 1))
+    end
+end
+
+-- 0x96 was observed at state 0 before selection, 1 after selecting a
+-- correlated target, and 2 after GO. These labels are observational, not a
+-- complete state-machine specification for all aircraft or firmware versions.
+enums.MBINO_MULTI_STATE_ENUM = {
+    [0] = 'Idle / no selected target',
+    [1] = 'Target selected (observed)',
+    [2] = 'Tracking after GO (observed)',
+}
+f.mbino_multi_state = ProtoField.uint8 ("dji_dumlv1.mbino_multi_state", "Multi Tracking State", base.DEC, enums.MBINO_MULTI_STATE_ENUM)
+f.mbino_multi_state_count = ProtoField.uint8 ("dji_dumlv1.mbino_multi_state_count", "Target Count", base.DEC)
+f.mbino_multi_state_overall = ProtoField.uint8 ("dji_dumlv1.mbino_multi_state_overall", "Overall Tracking State", base.HEX)
+f.mbino_multi_state_mode = ProtoField.uint8 ("dji_dumlv1.mbino_multi_state_mode", "Tracking Mode", base.DEC)
+f.mbino_multi_state_max_speed = ProtoField.uint8 ("dji_dumlv1.mbino_multi_state_max_speed", "Maximum Speed", base.DEC)
+f.mbino_multi_state_speed_threshold = ProtoField.uint8 ("dji_dumlv1.mbino_multi_state_speed_threshold", "Speed Threshold", base.DEC)
+f.mbino_multi_state_exception = ProtoField.int8 ("dji_dumlv1.mbino_multi_state_exception", "Exception Code", base.DEC)
+f.mbino_multi_state_gps_used = ProtoField.uint8 ("dji_dumlv1.mbino_multi_state_gps_used", "GPS Used", base.DEC)
+f.mbino_multi_state_control_error = ProtoField.uint8 ("dji_dumlv1.mbino_multi_state_control_error", "Take Control Error", base.HEX)
+f.mbino_multi_state_high_speed = ProtoField.uint8 ("dji_dumlv1.mbino_multi_state_high_speed", "High Speed Flags", base.HEX)
+
+local function mbino_multi_state_dissector(pkt_length, buffer, pinfo, subtree)
+    if bit32.band(buffer(8, 1):uint(), 0x80) ~= 0 then return end -- ACK
+    local payload = buffer(11, pkt_length - 13)
+    if payload:len() < 7 then
+        subtree:add_expert_info(PI_PROTOCOL, PI_WARN, "Eye Multi Tracking State: Expected at least 7 bytes")
+        return
+    end
+    subtree:add(f.mbino_multi_state, payload(0, 1))
+    subtree:add(f.mbino_multi_state_count, payload(1, 1))
+    subtree:add(f.mbino_multi_state_overall, payload(2, 1))
+    subtree:add(f.mbino_multi_state_mode, payload(3, 1))
+    subtree:add(f.mbino_multi_state_max_speed, payload(4, 1))
+    subtree:add(f.mbino_multi_state_speed_threshold, payload(5, 1))
+    subtree:add_le(f.mbino_multi_state_exception, payload(6, 1))
+    if payload:len() > 7 then subtree:add(f.mbino_multi_state_gps_used, payload(7, 1)) end
+    if payload:len() > 8 then subtree:add(f.mbino_multi_state_control_error, payload(8, 1)) end
+    if payload:len() > 9 then subtree:add(f.mbino_multi_state_high_speed, payload(9, 1)) end
+end
+
 local MBINO_UART_CMD_DISSECT = {
     [0x01] = mbino_bino_info_dissector,
     [0x06] = mbino_avoidance_param_dissector,
@@ -2684,6 +2796,7 @@ local MBINO_UART_CMD_DISSECT = {
     [0x0d] = mbino_track_log_dissector,
     [0x0e] = mbino_point_log_dissector,
     [0x19] = mbino_flat_check_dissector,
+    [0x20] = mbino_track_select_dissector,
     [0x23] = mbino_tracking_status_push_dissector,
     [0x26] = mbino_tapgo_status_push_dissector,
     [0x2a] = mbino_com_status_update_dissector,
@@ -2692,6 +2805,8 @@ local MBINO_UART_CMD_DISSECT = {
     [0x32] = mbino_easy_self_calib_state_dissector,
     [0x39] = mbino_vision_tip_dissector,
     [0x3a] = mbino_precise_landing_energy_dissector,
+    [0x95] = mbino_multi_targets_dissector,
+    [0x96] = mbino_multi_state_dissector,
 }
 
 -- Simulation - Simu Connect Heart Packet - 0x01
@@ -2781,7 +2896,65 @@ local SIM_UART_CMD_DISSECT = {
     [0x07] = sim_wind_dissector,
 }
 
+-- ESC - ESC Unknown A1 - 0xA1
+-- Seen in: M600 Pro ESC m1200 v01.37.0256 (reply builder; no request found in the A3 FC)
+
+f.esc_unknown_a1_status = ProtoField.uint8 ("dji_dumlv1.esc_unknown_a1_status", "Status", base.HEX)
+f.esc_unknown_a1_unk1 = ProtoField.uint8 ("dji_dumlv1.esc_unknown_a1_unknown1", "Unknown1", base.HEX)
+f.esc_unknown_a1_val1 = ProtoField.uint16 ("dji_dumlv1.esc_unknown_a1_val1", "Value1", base.DEC, nil, nil, "Motor parameter scaled by 1e5")
+f.esc_unknown_a1_val2 = ProtoField.uint16 ("dji_dumlv1.esc_unknown_a1_val2", "Value2", base.DEC, nil, nil, "Motor parameter scaled by 1e5")
+f.esc_unknown_a1_val3 = ProtoField.uint16 ("dji_dumlv1.esc_unknown_a1_val3", "Value3", base.DEC, nil, nil, "Motor parameter scaled by 1e9")
+f.esc_unknown_a1_unk8 = ProtoField.bytes ("dji_dumlv1.esc_unknown_a1_unknown8", "Unknown8", base.SPACE)
+
+local function esc_unknown_a1_dissector(pkt_length, buffer, pinfo, subtree)
+    local offset = 11
+    local payload = buffer(offset, pkt_length - offset - 2)
+    offset = 0
+
+    if (payload:len() >= 12) then -- Response
+        subtree:add_le (f.esc_unknown_a1_status, payload(offset, 1))
+        offset = offset + 1
+
+        subtree:add_le (f.esc_unknown_a1_unk1, payload(offset, 1))
+        offset = offset + 1
+
+        subtree:add_le (f.esc_unknown_a1_val1, payload(offset, 2))
+        offset = offset + 2
+
+        subtree:add_le (f.esc_unknown_a1_val2, payload(offset, 2))
+        offset = offset + 2
+
+        subtree:add_le (f.esc_unknown_a1_val3, payload(offset, 2))
+        offset = offset + 2
+
+        subtree:add_le (f.esc_unknown_a1_unk8, payload(offset, 4))
+        offset = offset + 4
+
+        if (offset ~= 12) then subtree:add_expert_info(PI_MALFORMED,PI_ERROR,"ESC Unknown A1: Offset does not match - internal inconsistency") end
+    end
+    if (payload:len() ~= offset) then subtree:add_expert_info(PI_PROTOCOL,PI_WARN,"ESC Unknown A1: Payload size different than expected") end
+end
+
+-- ESC - ESC Mute Set - 0xB0
+-- Sent by the A3 FC (escm_set_mute) to every ESC; the request has no payload.
+
+f.esc_mute_set_status = ProtoField.uint8 ("dji_dumlv1.esc_mute_set_status", "Status", base.HEX)
+
+local function esc_mute_set_dissector(pkt_length, buffer, pinfo, subtree)
+    local offset = 11
+    local payload = buffer(offset, pkt_length - offset - 2)
+    offset = 0
+
+    if (payload:len() >= 1) then -- Response
+        subtree:add_le (f.esc_mute_set_status, payload(offset, 1))
+        offset = offset + 1
+    end
+    if (payload:len() ~= offset) then subtree:add_expert_info(PI_PROTOCOL,PI_WARN,"ESC Mute Set: Payload size different than expected") end
+end
+
 local ESC_UART_CMD_DISSECT = {
+    [0xa1] = esc_unknown_a1_dissector,
+    [0xb0] = esc_mute_set_dissector,
 }
 
 -- Battery - Battery Static Data - 0x01
@@ -3298,6 +3471,128 @@ f.payload = ProtoField.bytes ("dji_dumlv1.payload", "Payload", base.SPACE)
 -- [B+Payload] CRC
 f.crc = ProtoField.uint16 ("dji_dumlv1.crc", "CRC", base.HEX)
 
+-- DUML v0 packets (protocol version 0): [4] Cmd, [5] Direction, [6..] Payload, CRC.
+-- The same framing as flight record packets, but used on a serial link, ie. the ESC bus of the M600 Pro A3 FC,
+-- which carries v0 throttle/telemetry frames mixed with DUML v1 packets.
+
+local DJI_DUMLv0_DIRECTION_TEXT = {
+    [0x00] = 'Request',
+    [0x01] = 'Response',
+}
+
+local DJI_DUMLv0_CMD_TEXT = {
+    [0xa0] = 'ESC Throttle and Telemetry',
+}
+
+-- ESC Throttle and Telemetry - 0xA0
+-- Seen in: M600 Pro A3 FC m0306 v01.00.01.65 and its ESC m1200 v01.37.0256.
+-- The FC sends a request every 10 ms with one throttle word per motor; only the ESC addressed by Poll Index
+-- answers, with its telemetry. Mode 0x40/0x41 is used for ID assignment: the ESC which has just received
+-- a series of 500 us pulses on its PWM line takes Poll Index as its ID.
+
+local DJI_DUMLv0_ESC_MODE_TEXT = {
+    [0x00] = 'Normal',
+    [0x01] = 'ID Assign',
+}
+
+f.v0_cmd = ProtoField.uint8 ('dji_dumlv1.v0_cmd', "Cmd", base.HEX)
+f.v0_direction = ProtoField.uint8 ('dji_dumlv1.v0_direction', "Direction", base.HEX, DJI_DUMLv0_DIRECTION_TEXT)
+
+f.esc_throttle_mode = ProtoField.uint8 ("dji_dumlv1.esc_throttle_mode", "Mode", base.HEX, DJI_DUMLv0_ESC_MODE_TEXT, 0xC0)
+f.esc_throttle_mode_low = ProtoField.uint8 ("dji_dumlv1.esc_throttle_mode_low", "Mode Low Bits", base.HEX, nil, 0x3F)
+f.esc_throttle_poll_index = ProtoField.uint8 ("dji_dumlv1.esc_throttle_poll_index", "Poll Index", base.DEC, nil, 0x1F)
+f.esc_throttle_poll_unk = ProtoField.uint8 ("dji_dumlv1.esc_throttle_poll_unk", "Poll Unknown Bits", base.HEX, nil, 0xE0)
+f.esc_throttle_motor = ProtoField.uint16 ("dji_dumlv1.esc_throttle_motor", "Motor", base.HEX)
+f.esc_throttle_motor_pulse = ProtoField.uint16 ("dji_dumlv1.esc_throttle_motor_pulse", "Pulse Width (us)", base.DEC, nil, 0x3FFF, "Same value as on the PWM line; 940 stops the motor, 1120-1920 is the throttle range")
+f.esc_throttle_motor_gpio0 = ProtoField.uint16 ("dji_dumlv1.esc_throttle_motor_gpio0", "Output 0", base.DEC, nil, 0x4000, "Drives an ESC GPIO, probably an arm LED")
+f.esc_throttle_motor_gpio1 = ProtoField.uint16 ("dji_dumlv1.esc_throttle_motor_gpio1", "Output 1", base.DEC, nil, 0x8000, "Drives an ESC GPIO, probably an arm LED")
+
+f.esc_telemetry_index = ProtoField.uint8 ("dji_dumlv1.esc_telemetry_index", "ESC Index", base.DEC)
+local DJI_DUMLv0_ESC_STATUS_TEXT = {
+    [0x00] = 'OK',
+    [0x0e] = 'PPM Line Break',
+}
+
+f.esc_telemetry_status = ProtoField.uint8 ("dji_dumlv1.esc_telemetry_status", "Status", base.HEX, DJI_DUMLv0_ESC_STATUS_TEXT, nil, "Any non-zero value is reported by the FC as ESC error")
+f.esc_telemetry_voltage = ProtoField.uint16 ("dji_dumlv1.esc_telemetry_voltage", "Voltage", base.DEC)
+f.esc_telemetry_current = ProtoField.int16 ("dji_dumlv1.esc_telemetry_current", "Current", base.DEC)
+f.esc_telemetry_temperature = ProtoField.int16 ("dji_dumlv1.esc_telemetry_temperature", "Temperature (C)", base.DEC)
+f.esc_telemetry_speed = ProtoField.int16 ("dji_dumlv1.esc_telemetry_speed", "Speed (rpm)", base.DEC)
+f.esc_telemetry_ppm_recv = ProtoField.uint16 ("dji_dumlv1.esc_telemetry_ppm_recv", "PPM Received (us)", base.DEC, nil, nil, "Pulse width measured on the PWM line")
+f.esc_telemetry_v_out = ProtoField.uint16 ("dji_dumlv1.esc_telemetry_v_out", "V Out", base.DEC)
+f.esc_telemetry_debug0 = ProtoField.uint16 ("dji_dumlv1.esc_telemetry_debug0", "Debug0", base.HEX, nil, nil, "Flags; bit 15 enables the GPIO outputs of the request")
+f.esc_telemetry_debug1 = ProtoField.int16 ("dji_dumlv1.esc_telemetry_debug1", "Debug1", base.DEC)
+f.esc_telemetry_debug2 = ProtoField.int16 ("dji_dumlv1.esc_telemetry_debug2", "Debug2", base.DEC)
+
+local function esc_throttle_telemetry_dissector(pkt_length, buffer, pinfo, subtree)
+    local offset = 6
+    local payload = buffer(offset, pkt_length - offset - 2)
+    local direction = buffer(5, 1):uint()
+    offset = 0
+
+    if (direction == 0) then -- Request from FC
+        subtree:add (f.esc_throttle_mode, payload(offset, 1))
+        subtree:add (f.esc_throttle_mode_low, payload(offset, 1))
+        offset = offset + 1
+
+        subtree:add (f.esc_throttle_poll_index, payload(offset, 1))
+        subtree:add (f.esc_throttle_poll_unk, payload(offset, 1))
+        offset = offset + 1
+
+        local i = 1
+        while (payload:len() >= offset + 2) do
+            local word = payload(offset, 2):le_uint()
+            local motor_tree = subtree:add_le (f.esc_throttle_motor, payload(offset, 2), word,
+              string.format("Motor %d: %d us", i, bit32.band(word, 0x3FFF)))
+            motor_tree:add_le (f.esc_throttle_motor_pulse, payload(offset, 2))
+            motor_tree:add_le (f.esc_throttle_motor_gpio0, payload(offset, 2))
+            motor_tree:add_le (f.esc_throttle_motor_gpio1, payload(offset, 2))
+            offset = offset + 2
+            i = i + 1
+        end
+    else -- Response from ESC
+        subtree:add (f.esc_telemetry_index, payload(offset, 1))
+        offset = offset + 1
+
+        subtree:add (f.esc_telemetry_status, payload(offset, 1))
+        offset = offset + 1
+
+        subtree:add_le (f.esc_telemetry_voltage, payload(offset, 2))
+        offset = offset + 2
+
+        subtree:add_le (f.esc_telemetry_current, payload(offset, 2))
+        offset = offset + 2
+
+        subtree:add_le (f.esc_telemetry_temperature, payload(offset, 2))
+        offset = offset + 2
+
+        subtree:add_le (f.esc_telemetry_speed, payload(offset, 2))
+        offset = offset + 2
+
+        subtree:add_le (f.esc_telemetry_ppm_recv, payload(offset, 2))
+        offset = offset + 2
+
+        subtree:add_le (f.esc_telemetry_v_out, payload(offset, 2))
+        offset = offset + 2
+
+        subtree:add_le (f.esc_telemetry_debug0, payload(offset, 2))
+        offset = offset + 2
+
+        subtree:add_le (f.esc_telemetry_debug1, payload(offset, 2))
+        offset = offset + 2
+
+        subtree:add_le (f.esc_telemetry_debug2, payload(offset, 2))
+        offset = offset + 2
+
+        if (offset ~= 20) then subtree:add_expert_info(PI_MALFORMED,PI_ERROR,"ESC Telemetry: Offset does not match - internal inconsistency") end
+    end
+    if (payload:len() ~= offset) then subtree:add_expert_info(PI_PROTOCOL,PI_WARN,"ESC Throttle and Telemetry: Payload size different than expected") end
+end
+
+local DJI_DUMLv0_CMD_DISSECT = {
+    [0xa0] = esc_throttle_telemetry_dissector,
+}
+
 -- Dissector top level function; is called within this dissector, but can also be called from outsude
 function dji_dumlv1_main_dissector(buffer, pinfo, subtree)
     local offset = 1
@@ -3367,6 +3662,31 @@ function dji_dumlv1_main_dissector(buffer, pinfo, subtree)
                 if not ok then
                     payload_tree:add_expert_info(PI_UNDECODED, PI_NOTE, "sub-dissector error: " .. tostring(err))
                 end
+            end
+
+        end
+
+    elseif pkt_protover == 0 then
+
+        -- [4] Cmd (has variable valuestring)
+        local cmd = buffer(offset,1):uint()
+        subtree:add (f.v0_cmd, buffer(offset, 1), cmd, string.format("%s: %s (0x%02X)", "Cmd", DJI_DUMLv0_CMD_TEXT[cmd] or "Unknown", cmd))
+        offset = offset + 1
+
+        -- [5] Direction
+        subtree:add (f.v0_direction, buffer(offset, 1))
+        offset = offset + 1
+
+        set_info(cmd, pinfo, DJI_DUMLv0_CMD_TEXT)
+
+        -- [6] Payload
+        if pkt_length > offset+2 then
+            payload_tree = subtree:add(f.payload, buffer(offset, pkt_length - offset - 2))
+
+            local dissector = DJI_DUMLv0_CMD_DISSECT[cmd]
+
+            if dissector ~= nil then
+                dissector(pkt_length, buffer, pinfo, payload_tree)
             end
 
         end
