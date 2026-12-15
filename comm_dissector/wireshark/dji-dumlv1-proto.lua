@@ -107,7 +107,7 @@ DJI_DUMLv1_CMD_SET_TEXT = {
     [23] = 'Watch',
     [24] = 'Module 4G',
     [25] = 'Onboard SDK',
-    [28] = 'RM',
+    [28] = 'Third-party Camera', -- CAMERA_THIRDPARTY in the DJI Ronin app; previously labelled 'RM'
     [31] = 'VFence',
     [32] = 'NarrowBand',
     [34] = 'FlyC2',
@@ -641,6 +641,25 @@ local ADSB_UART_CMD_TEXT = {
     [0x17] = 'Push Avoidance Action Get ',
 }
 
+-- Cameras driven through a Ronin camera control port (RSS, USB, multi-camera
+-- cable, Bluetooth shutter). Names from CmdIdThirdPartyCamera, DJI Ronin app 2.2.2.
+local THIRDPARTY_CAMERA_UART_CMD_TEXT = {
+    [0x01] = 'Param Push',
+    [0x02] = 'Param Set',
+    [0x03] = 'Get Table',
+    [0x04] = 'Param Subscribe',
+    [0x06] = 'Get Frame',
+    [0x07] = 'Set Frame',
+    [0xa0] = 'Get Push Status Info',
+    [0xa1] = 'Get Push Lens Info',
+    [0xa2] = 'Set Action',
+    [0xa3] = 'Set Params',
+    [0xa6] = 'Set Ctrl Type',
+    [0xa7] = 'Set Camera Info',
+    [0xa8] = 'Get Camera Info',
+    [0xa9] = 'Get Push Camera Info',
+}
+
 -- NOTE: These were not found in CWD
 dofile(script_path .. 'dji-dumlv1-general.lua')
 dofile(script_path .. 'dji-dumlv1-camera.lua')
@@ -669,6 +688,7 @@ DJI_DUMLv1_CMD_TEXT = {
     [0x15] = GLASS_UART_CMD_TEXT,
     [0x18] = MODULE4G_UART_CMD_TEXT,
     [0x19] = ONBOARDSDK_UART_CMD_TEXT,
+    [0x1c] = THIRDPARTY_CAMERA_UART_CMD_TEXT,
     [0x1f] = VFENCE_UART_CMD_TEXT,
     [0x20] = NARROWBAND_UART_CMD_TEXT,
     [0x22] = FLYC2_UART_CMD_TEXT,
@@ -3413,6 +3433,160 @@ local ADSB_UART_CMD_DISSECT = {
 
 }
 
+-- Third-party Camera - Param Push - 0x01
+-- Description: Parameters of a camera attached to the gimbal camera control port.
+--   One count byte, then [u16 param id][u8 length][value, little endian] per parameter.
+--   Layout per DataThirdPartyCameraParamPush in the DJI Ronin app 2.2.2.
+-- Supported in: RS 4 Pro gimbal 4.7
+
+enums.THIRDPARTY_CAMERA_PARAM_ID_ENUM = {
+    [0x0001] = 'Camera Type',
+    [0x0002] = 'Line Type',
+    [0x0003] = 'Capture Status',
+    [0x1001] = 'EV Mode',
+    [0x1002] = 'Aperture',
+    [0x1003] = 'Shutter',
+    [0x1004] = 'ISO',
+    [0x1005] = 'EV',
+    [0x2001] = 'Focus Rank',
+    [0x2002] = 'Zoom Rank',
+}
+
+enums.THIRDPARTY_CAMERA_TYPE_ENUM = {
+    [0xa6] = 'Hasselblad H6D-50c',
+    [0xa7] = 'Hasselblad H6D-100c',
+    [0xa8] = 'RED',
+    [0xa9] = 'ARRI',
+    [0xad] = 'Nikon (USB)',
+    [0xae] = 'Sony',
+    [0xaf] = 'Panasonic',
+    [0xb0] = 'Canon',
+    [0xb1] = 'Sony (default)',
+    [0xb2] = 'Hasselblad',
+    [0xb3] = 'Fujifilm',
+    [0xb4] = 'Blackmagic BMPCC',
+    [0xb5] = 'Z CAM',
+    [0xb6] = 'Olympus',
+    [0xb7] = 'Sigma',
+    [0xfe] = 'Third-party (general)',
+    [0xff] = 'None',
+}
+
+enums.THIRDPARTY_CAMERA_LINE_TYPE_ENUM = {
+    [0x00] = 'USB',
+    [0x01] = 'RSS',
+    [0x02] = 'Multi-camera cable',
+    [0x03] = 'Audio',
+    [0x05] = 'Bluetooth',
+    [0xff] = 'None',
+}
+
+enums.THIRDPARTY_CAMERA_CAPTURE_STATUS_ENUM = {
+    [0x00] = 'Not recording',
+    [0x01] = 'Start',
+    [0x02] = 'Recording',
+    [0x03] = 'Stop',
+    [0x07] = 'Other',
+}
+
+f.thirdparty_camera_param_push_count = ProtoField.uint8 ("dji_dumlv1.thirdparty_camera_param_push_count", "Param Count", base.DEC)
+f.thirdparty_camera_param_push_id = ProtoField.uint16 ("dji_dumlv1.thirdparty_camera_param_push_id", "Param", base.HEX, enums.THIRDPARTY_CAMERA_PARAM_ID_ENUM)
+f.thirdparty_camera_param_push_len = ProtoField.uint8 ("dji_dumlv1.thirdparty_camera_param_push_len", "Param Length", base.DEC)
+f.thirdparty_camera_param_push_camera_type = ProtoField.uint8 ("dji_dumlv1.thirdparty_camera_param_push_camera_type", "Camera Type", base.HEX, enums.THIRDPARTY_CAMERA_TYPE_ENUM)
+f.thirdparty_camera_param_push_line_type = ProtoField.uint8 ("dji_dumlv1.thirdparty_camera_param_push_line_type", "Line Type", base.HEX, enums.THIRDPARTY_CAMERA_LINE_TYPE_ENUM)
+f.thirdparty_camera_param_push_capture_status = ProtoField.uint8 ("dji_dumlv1.thirdparty_camera_param_push_capture_status", "Capture Status", base.DEC, enums.THIRDPARTY_CAMERA_CAPTURE_STATUS_ENUM)
+f.thirdparty_camera_param_push_value_u8 = ProtoField.uint8 ("dji_dumlv1.thirdparty_camera_param_push_value_u8", "Value", base.HEX)
+f.thirdparty_camera_param_push_value_u16 = ProtoField.uint16 ("dji_dumlv1.thirdparty_camera_param_push_value_u16", "Value", base.HEX)
+f.thirdparty_camera_param_push_value_u32 = ProtoField.uint32 ("dji_dumlv1.thirdparty_camera_param_push_value_u32", "Value", base.HEX)
+f.thirdparty_camera_param_push_value_bytes = ProtoField.bytes ("dji_dumlv1.thirdparty_camera_param_push_value_bytes", "Value", base.SPACE)
+
+local THIRDPARTY_CAMERA_PARAM_ENUM_FIELDS = {
+    [0x0001] = f.thirdparty_camera_param_push_camera_type,
+    [0x0002] = f.thirdparty_camera_param_push_line_type,
+    [0x0003] = f.thirdparty_camera_param_push_capture_status,
+}
+
+local function thirdparty_camera_param_push_dissector(pkt_length, buffer, pinfo, subtree)
+    local offset = 11
+    local payload = buffer(offset, pkt_length - offset - 2)
+    offset = 0
+
+    subtree:add_le (f.thirdparty_camera_param_push_count, payload(offset, 1))
+    offset = offset + 1
+
+    while (payload:len() >= offset + 3) do
+        local param_id = payload(offset, 2):le_uint()
+        local param_len = payload(offset + 2, 1):uint()
+        subtree:add_le (f.thirdparty_camera_param_push_id, payload(offset, 2))
+        subtree:add_le (f.thirdparty_camera_param_push_len, payload(offset + 2, 1))
+        offset = offset + 3
+
+        if (payload:len() < offset + param_len) then
+            subtree:add_expert_info(PI_MALFORMED,PI_ERROR,"Param Push: Parameter runs past the payload")
+            return
+        end
+
+        if (param_len == 1 and THIRDPARTY_CAMERA_PARAM_ENUM_FIELDS[param_id] ~= nil) then
+            subtree:add_le (THIRDPARTY_CAMERA_PARAM_ENUM_FIELDS[param_id], payload(offset, 1))
+        elseif (param_len == 1) then
+            subtree:add_le (f.thirdparty_camera_param_push_value_u8, payload(offset, 1))
+        elseif (param_len == 2) then
+            subtree:add_le (f.thirdparty_camera_param_push_value_u16, payload(offset, 2))
+        elseif (param_len == 4) then
+            subtree:add_le (f.thirdparty_camera_param_push_value_u32, payload(offset, 4))
+        elseif (param_len > 0) then
+            subtree:add (f.thirdparty_camera_param_push_value_bytes, payload(offset, param_len))
+        end
+        offset = offset + param_len
+    end
+
+    if (payload:len() ~= offset) then subtree:add_expert_info(PI_PROTOCOL,PI_WARN,"Param Push: Payload size different than expected") end
+end
+
+-- Third-party Camera - Set Action - 0xa2
+-- Description: Triggers an action on the attached camera. The request is an u16 action,
+--   the reply carries a status byte, 0 on success. Layout per DataThirdPartyCameraSetAction
+--   in the DJI Ronin app 2.2.2.
+-- Supported in: UNKNOWN
+
+enums.THIRDPARTY_CAMERA_ACTION_ENUM = {
+    [1] = 'Capture',
+    [2] = 'Stop Capture',
+    [3] = 'Start Record',
+    [4] = 'Stop Record',
+    [5] = 'Center AF',
+    [6] = 'Focus Offset',
+    [100] = 'Other',
+}
+
+f.thirdparty_camera_set_action_action = ProtoField.uint16 ("dji_dumlv1.thirdparty_camera_set_action_action", "Action", base.DEC, enums.THIRDPARTY_CAMERA_ACTION_ENUM)
+f.thirdparty_camera_set_action_status = ProtoField.uint8 ("dji_dumlv1.thirdparty_camera_set_action_status", "Status", base.HEX)
+
+local function thirdparty_camera_set_action_dissector(pkt_length, buffer, pinfo, subtree)
+    local pack_type = bit32.rshift(bit32.band(buffer(8,1):uint(), 0x80), 7)
+
+    local offset = 11
+    local payload = buffer(offset, pkt_length - offset - 2)
+    offset = 0
+
+    if pack_type == 0 then -- Request
+        if (payload:len() >= 2) then
+            subtree:add_le (f.thirdparty_camera_set_action_action, payload(offset, 2))
+            offset = offset + 2
+        end
+    else -- Response
+        subtree:add_le (f.thirdparty_camera_set_action_status, payload(offset, 1))
+        offset = offset + 1
+    end
+
+    if (payload:len() ~= offset) then subtree:add_expert_info(PI_PROTOCOL,PI_WARN,"Set Action: Payload size different than expected") end
+end
+
+local THIRDPARTY_CAMERA_UART_CMD_DISSECT = {
+    [0x01] = thirdparty_camera_param_push_dissector,
+    [0xa2] = thirdparty_camera_set_action_dissector,
+}
+
 DJI_DUMLv1_CMD_DISSECT = {
     [0x00] = GENERAL_UART_CMD_DISSECT,
     [0x01] = SPECIAL_UART_CMD_DISSECT,
@@ -3431,7 +3605,8 @@ DJI_DUMLv1_CMD_DISSECT = {
     [0x0e] = DATA_LOG_UART_CMD_DISSECT,
     [0x0f] = RTK_UART_CMD_DISSECT,
     [0x10] = AUTO_UART_CMD_DISSECT,
-    [0x11] = ADSB_UART_CMD_DISSECT, 
+    [0x11] = ADSB_UART_CMD_DISSECT,
+    [0x1c] = THIRDPARTY_CAMERA_UART_CMD_DISSECT,
 }
 
 -- Top level packet fields
@@ -3593,6 +3768,15 @@ local DJI_DUMLv0_CMD_DISSECT = {
     [0xa0] = esc_throttle_telemetry_dissector,
 }
 
+-- Run a payload dissector; a Lua error caused by malformed payload is reported on the packet,
+-- instead of aborting dissection of the CRC and of further packets within the same buffer.
+local function call_payload_dissector(dissector, pkt_length, buffer, pinfo, payload_tree)
+    local ok, err = pcall(dissector, pkt_length, buffer, pinfo, payload_tree)
+    if not ok then
+        payload_tree:add_expert_info(PI_MALFORMED,PI_ERROR,"Payload dissection failed: " .. tostring(err))
+    end
+end
+
 -- Dissector top level function; is called within this dissector, but can also be called from outsude
 function dji_dumlv1_main_dissector(buffer, pinfo, subtree)
     local offset = 1
@@ -3658,10 +3842,7 @@ function dji_dumlv1_main_dissector(buffer, pinfo, subtree)
             local dissector = dissector_group[cmd]
 
             if dissector ~= nil then
-                local ok, err = pcall(dissector, pkt_length, buffer, pinfo, payload_tree)
-                if not ok then
-                    payload_tree:add_expert_info(PI_UNDECODED, PI_NOTE, "sub-dissector error: " .. tostring(err))
-                end
+                call_payload_dissector(dissector, pkt_length, buffer, pinfo, payload_tree)
             end
 
         end
@@ -3686,7 +3867,7 @@ function dji_dumlv1_main_dissector(buffer, pinfo, subtree)
             local dissector = DJI_DUMLv0_CMD_DISSECT[cmd]
 
             if dissector ~= nil then
-                dissector(pkt_length, buffer, pinfo, payload_tree)
+                call_payload_dissector(dissector, pkt_length, buffer, pinfo, payload_tree)
             end
 
         end
@@ -3716,130 +3897,148 @@ function DJI_DUMLv1_PROTO.dissector (buffer, pinfo, tree)
 
 end
 
--- Per-conversation state for USB bulk reassembly.
--- usb_partial: conv_key -> ByteArray of bytes not yet forming a complete DUML packet.
--- usb_frame_ba: frame_num -> ByteArray of the combined data seen at that frame (used on re-dissection passes).
--- Both are reset in DJI_DUMLv1_PROTO.init() on each Wireshark reload/re-analysis.
-local usb_partial = {}
-local usb_frame_ba = {}
-
-local function usb_conv_key(pinfo)
-    return tostring(pinfo.src) .. "->" .. tostring(pinfo.dst)
+-- Checks DUML header checksum - CRC-8 (polynomial 0x31, reflected) with seed 0x77,
+-- computed over the delimiter and the length field.
+local function heuristic_header_crc_ok(buffer, offset)
+    local crc = 0x77
+    for i = 0, 2 do
+        crc = bit32.bxor(crc, buffer(offset + i, 1):uint())
+        for _ = 1, 8 do
+            if bit32.band(crc, 1) ~= 0 then
+                crc = bit32.bxor(bit32.rshift(crc, 1), 0x8C)
+            else
+                crc = bit32.rshift(crc, 1)
+            end
+        end
+    end
+    return (crc == buffer(offset + 3, 1):uint())
 end
 
--- USB bulk heuristic: manually reassembles DUML packets split across multiple URBs.
--- Wireshark has no desegmentation API for USB, so we maintain per-endpoint ByteArray
--- state across frames.  On the first dissection pass (pinfo.visited == false) we
--- accumulate data; on re-dissection passes we replay from the cached ByteArray.
-local function heuristic_dissector_usb(buffer, pinfo, tree)
-    local frame_key = pinfo.number
-    local conv_key = usb_conv_key(pinfo)
+-- Heuristic version, checks if packet is correct.
+-- Dissects all complete packets in the buffer. Returns amount of packets dissected, and offset
+-- of an incomplete packet at end of the buffer (or nil if there is none).
+-- A packet is accepted as incomplete only if its header checksum matches; if the buffer ends
+-- before the checksum, only if there were valid packets before it.
+local function heuristic_dissect_packets(buffer, pinfo, tree)
 
-    local combined_ba
-    if pinfo.visited then
-        combined_ba = usb_frame_ba[frame_key]
-        if not combined_ba then return false end
-    else
-        combined_ba = ByteArray.new()
-        local partial = usb_partial[conv_key]
-        if partial then combined_ba:append(partial) end
-        combined_ba:append(buffer:bytes())
-        usb_partial[conv_key] = nil  -- consumed; re-set below if there is leftover
-        usb_frame_ba[frame_key] = combined_ba
-    end
-
-    local combined_tvb = combined_ba:tvb("DJI DUML (reassembled)")
     local num_packets = 0
     local offset = 0
 
-    while true do
-        local remaining = combined_tvb:len() - offset
+    while (buffer:len() > offset) do
 
-        -- Need at least SOF (1) + length field (2) to do anything useful.
-        if remaining < 3 then
-            if not pinfo.visited and remaining > 0 then
-                usb_partial[conv_key] = combined_ba:subset(offset, remaining)
-            end
-            break
-        end
-
-        if combined_tvb(offset, 1):uint() ~= 0x55 then break end
-
-        local raw = combined_tvb(offset + 1, 2):le_uint()
-        local pkt_length  = bit32.band(raw, 0x03FF)
-        local pkt_protover = bit32.rshift(bit32.band(raw, 0xFC00), 10)
-
-        if pkt_length < 10 then break end
-        if pkt_protover > 2 then break end
-
-        -- Packet split across URB boundary: save bytes and wait for the next frame.
-        if remaining < pkt_length then
-            if not pinfo.visited then
-                usb_partial[conv_key] = combined_ba:subset(offset, remaining)
-            end
-            break
-        end
-
-        num_packets = num_packets + 1
-        local subtree = tree:add(DJI_DUMLv1_PROTO, combined_tvb(offset, pkt_length))
-        subtree:add(f.delimiter, combined_tvb(offset, 1))
-        dji_dumlv1_main_dissector(combined_tvb(offset, pkt_length), pinfo, subtree)
-        offset = offset + pkt_length
-    end
-
-    return num_packets > 0
-end
-
--- TCP heuristic: uses Wireshark's built-in TCP desegmentation API so that DUML
--- packets split across TCP segments are reassembled automatically by the TCP layer.
-local function heuristic_dissector_tcp(buffer, pinfo, tree)
-    local num_packets = 0
-    local offset = 0
-
-    while true do
         local remaining = buffer:len() - offset
 
-        -- Need at least SOF (1) + length field (2) to proceed.
-        if remaining < 3 then
-            if remaining > 0 then
-                pinfo.desegment_offset = offset
-                pinfo.desegment_len = DESEGMENT_ONE_MORE_SEGMENT
-            end
+        local pkt_type = buffer(offset,1):uint()
+        if (pkt_type ~= 0x55) then break end
+
+        if (remaining < 3) then
+            if (num_packets > 0) then return num_packets, offset end
             break
         end
 
-        if buffer(offset, 1):uint() ~= 0x55 then break end
+        -- [1-2] The Pkt length | protocol version
+        local pkt_length = buffer(offset+1,2):le_uint()
+        local pkt_protover = pkt_length
+        -- bit32 lib requires LUA 5.2
+        pkt_length = bit32.band(pkt_length, 0x03FF)
+        pkt_protover = bit32.rshift(bit32.band(pkt_protover, 0xFC00), 10)
 
-        local raw = buffer(offset + 1, 2):le_uint()
-        local pkt_length  = bit32.band(raw, 0x03FF)
-        local pkt_protover = bit32.rshift(bit32.band(raw, 0xFC00), 10)
+        if (pkt_protover > 2) then break end
+        -- Shortest packets: DUML v0 without payload has 8 bytes, DUML v1 has 13
+        if (pkt_protover == 0 and pkt_length < 8) then break end
+        if (pkt_protover ~= 0 and pkt_length < 13) then break end
 
-        if pkt_length < 10 then break end
-        if pkt_protover > 2 then break end
+        if (remaining < 4) then
+            if (num_packets > 0) then return num_packets, offset end
+            break
+        end
 
-        -- Tell the TCP layer exactly how many more bytes are needed.
-        if remaining < pkt_length then
-            pinfo.desegment_offset = offset
-            pinfo.desegment_len = pkt_length - remaining
-            return true
+        if (pkt_length > remaining) then
+            if heuristic_header_crc_ok(buffer, offset) then return num_packets, offset end
+            break
         end
 
         num_packets = num_packets + 1
-        local subtree = tree:add(DJI_DUMLv1_PROTO, buffer(offset, pkt_length))
-        subtree:add(f.delimiter, buffer(offset, 1))
-        dji_dumlv1_main_dissector(buffer(offset, pkt_length), pinfo, subtree)
+        local subtree = tree:add (DJI_DUMLv1_PROTO, buffer(offset, pkt_length))
+        subtree:add (f.delimiter, buffer(offset, 1))
+
+        dji_dumlv1_main_dissector(buffer(offset,pkt_length), pinfo, subtree)
         offset = offset + pkt_length
+
     end
 
-    return num_packets > 0
+    return num_packets, nil
 end
 
+-- USB bulk transfers may split a packet between URBs, and Wireshark has no desegmentation
+-- for USB. The beginning of an incomplete packet is stored per direction of the endpoint,
+-- and prepended to the next URB in the same direction. Frames with prepended data are kept
+-- to re-dissect them when the user selects a packet.
+local usb_pending = {}
+local usb_reassembled = {}
+
+local function heuristic_dissector_usb(buffer, pinfo, tree)
+
+    local conv_key = tostring(pinfo.src) .. ">" .. tostring(pinfo.dst)
+    local combined = nil
+
+    if pinfo.visited then
+        combined = usb_reassembled[pinfo.number]
+    elseif usb_pending[conv_key] ~= nil then
+        combined = ByteArray.new()
+        combined:append(usb_pending[conv_key])
+        combined:append(buffer:bytes())
+        usb_pending[conv_key] = nil
+        usb_reassembled[pinfo.number] = combined
+    end
+
+    local data = buffer
+    if combined ~= nil then
+        data = combined:tvb("Reassembled DUML")
+    end
+
+    local num_packets, pending_offset = heuristic_dissect_packets(data, pinfo, tree)
+
+    if pending_offset ~= nil then
+        if not pinfo.visited then
+            usb_pending[conv_key] = data(pending_offset):bytes()
+        end
+        tree:add (DJI_DUMLv1_PROTO, data(pending_offset), "DJI DUMLv1, incomplete packet - continues in next transfer")
+        return true
+    end
+
+    return (num_packets > 0)
+end
+
+-- TCP segments may split a packet as well; the TCP dissector reassembles it on request.
+local function heuristic_dissector_tcp(buffer, pinfo, tree)
+
+    local num_packets, pending_offset = heuristic_dissect_packets(buffer, pinfo, tree)
+
+    if pending_offset ~= nil then
+        local remaining = buffer:len() - pending_offset
+        local needed = 0
+        -- With header checksum verified, the length field is trustworthy
+        if (remaining >= 4) then
+            needed = bit32.band(buffer(pending_offset+1,2):le_uint(), 0x03FF) - remaining
+        end
+        pinfo.desegment_offset = pending_offset
+        if (needed > 0) then
+            pinfo.desegment_len = needed
+        else
+            pinfo.desegment_len = DESEGMENT_ONE_MORE_SEGMENT
+        end
+        return true
+    end
+
+    return (num_packets > 0)
+end
 
 -- An initialization routine
 function DJI_DUMLv1_PROTO.init ()
-    -- Reset USB reassembly state on each Wireshark reload/re-analysis.
-    usb_partial = {}
-    usb_frame_ba = {}
+    -- Forget USB reassembly state from the previous capture
+    usb_pending = {}
+    usb_reassembled = {}
     -- Non-heuristic USB dissector registration would look like this
     --DissectorTable.get("usb.bulk"):add(0xffff, DJI_DUMLv1_PROTO)
     -- Bluetooth dissector, used for DJI Osmo and Ronin devices
